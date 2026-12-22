@@ -1,0 +1,17 @@
+/host/target/
+/plugin/target/
+/installer/target/
+/dist/
+/backup-workshop/
+/mod-build/
+/host/src/lua/mods/
+/installer/assets/mod/
+/installer/assets/scx-host.exe
+/installer/assets/scxbridge.dll
+/installer/assets/README.txt
+/install_mod.ps1
+/uninstall_mod.ps1
+SCV*.rar
+__pycache__/
+*.pyc
+/tests/

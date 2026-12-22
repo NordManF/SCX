@@ -1,0 +1,15 @@
+[package]
+name = "scx-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mlua = { version = "0.12", features = ["luajit", "vendored", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,242 @@
+{
+	"ScrapComputers - SCXScreen_0":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_0.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_1":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_1.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_2":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_2.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_3":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_3.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_4":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_4.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_5":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_5.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_6":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_6.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_7":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_7.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_8":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_8.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_9":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_9.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_10":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_10.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_11":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_11.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_12":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_12.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_13":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_13.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_14":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_14.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	},
+	"ScrapComputers - SCXScreen_15":
+	{
+		"effectList":
+		[
+			{
+				"name": "$CONTENT_DATA/Renderable/scx_screen_15.rend",
+				"type": "renderable"
+			}
+		],
+		"parameterList":
+		{
+			"renderableColor": "ffffffff"
+		},
+		"maxInstances": 2147483647
+	}
+}

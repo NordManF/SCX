@@ -1,0 +1,16 @@
+{
+	"lodList": [
+		{
+			"mesh": "$CONTENT_DATA/Objects/Mesh/Displays/Pixel.obj",
+			"subMeshList": [
+				{
+					"material": "DifAsg",
+					"textureList": [
+						"$CONTENT_DATA/Objects/Textures/scx_screen_5.tga",
+						"$CONTENT_DATA/Objects/Textures/glow_asg.png"
+					]
+				}
+			]
+		}
+	]
+}

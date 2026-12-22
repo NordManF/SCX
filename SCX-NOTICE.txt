@@ -1,0 +1,25 @@
+ScrapComputers SCX - modification notice
+========================================
+
+This package is a non-commercial modification of ScrapComputers
+(https://steamcommunity.com/sharedfiles/filedetails/?id=3269912087),
+Copyright (c) 2025-present ScrapComputers Team, distributed under the
+ScrapComputers Source-Available License (2025). The license text is included
+in SCX-LICENSE.txt and is retained verbatim.
+
+What was changed in the mod:
+- Scripts/Computer/Computer.lua: user Lua scripts are executed by an external
+  native host (scx-host.exe, Rust + LuaJIT) through a proxy LuaVM
+  (Scripts/Computer/SCXVM.lua, Scripts/Tools/Auto/SCXBridge.lua,
+  Scripts/SCX/*.lua).
+- Scripts/Display.lua: display rasterization and diffing moved to the external
+  host; clients apply binary effect operations received over the game network.
+- Tools/Database/ToolSets/main.toolset: registers the SCXBridge auto tool.
+
+Components outside the mod (not part of ScrapComputers):
+- scxbridge.dll: small native bridge loaded by Retrofit / SM-DLL-Injector.
+- scx-host.exe: external LuaJIT renderer/VM host.
+- scx-setup.exe: installer (keeps a pristine backup for uninstall).
+
+All original ScrapComputers code remains the property of the ScrapComputers
+Team and is used under the terms of SCX-LICENSE.txt.
