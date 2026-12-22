@@ -185,6 +185,16 @@ computes; clients only render the synced displays).
    Without Retrofit `scxbridge.dll` will not be loaded and SCX will not work
    (the SCX installer checks for Retrofit and prints a warning if it is missing).
 
+   > **Why Retrofit?** SCX does not use Retrofit's own features (faster
+   > physics, community skins, bigger maps, editors). SCX only needs its
+   > installer: the Retrofit setup installs **SM-DLL-Injector** (and Retrofit)
+   > into `Release\DLLModules`, and SM-DLL-Injector is what loads
+   > `scxbridge.dll` into Scrap Mechanic. In other words, the Retrofit
+   > installer is used as a convenient installer for SM-DLL-Injector, while
+   > Retrofit itself is just an extra feature pack that comes along. SCX does
+   > not call Retrofit's API; `scxbridge.dll` only needs SM-DLL-Injector to
+   > load `Release\DLLModules\scxbridge.dll`.
+
 4. Every player must install the **same** SCX package (the same
    `scx-setup.exe`): the network mirror-block format must match.
 
