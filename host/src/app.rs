@@ -72,6 +72,11 @@ impl App {
                 .map_err(|e| e.to_string())?;
                 Ok(())
             }
+            "audio_gain" => {
+                let g = msg.get("g").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                crate::media::set_gain(g);
+                Ok(())
+            }
             "req" => {
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let method = msg.get("m").and_then(|v| v.as_str()).unwrap_or("");
@@ -193,6 +198,16 @@ impl App {
                         crate::hlog(&format!("call unknown cid={} fn={}", cid, fname));
                         self.send_simple(&id, json!({"ok":false,"e":"unknown computer"}))
                     }
+                }
+            }
+            "player_net" => {
+                let cid = p.get("cid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                match crate::media::net_info(cid) {
+                    Some((display, delay_ms)) => self.send_simple(
+                        &id,
+                        json!({"ok":true,"active":true,"display":display,"delayMs":delay_ms}),
+                    ),
+                    None => self.send_simple(&id, json!({"ok":true,"active":false})),
                 }
             }
             "scene_get" => {

@@ -312,6 +312,7 @@ struct LuaApi {
     pushinteger: unsafe extern "C" fn(*mut c_void, isize),
     pushnil: unsafe extern "C" fn(*mut c_void),
     pushboolean: unsafe extern "C" fn(*mut c_void, i32),
+    tonumber: unsafe extern "C" fn(*mut c_void, i32) -> f64,
 }
 
 static LUA_API: OnceLock<LuaApi> = OnceLock::new();
@@ -344,6 +345,7 @@ unsafe fn resolve_lua() -> Option<&'static LuaApi> {
         pushinteger: sym(h, b"lua_pushinteger\0")?,
         pushnil: sym(h, b"lua_pushnil\0")?,
         pushboolean: sym(h, b"lua_pushboolean\0")?,
+        tonumber: sym(h, b"lua_tonumber\0")?,
     };
     let _ = LUA_API.set(api);
     LUA_API.get()
@@ -597,13 +599,36 @@ unsafe extern "C" fn lua_scx_send_frame(L: *mut c_void) -> i32 {
 unsafe extern "C" fn lua_scx_recv_frame(L: *mut c_void) -> i32 {
     let api = resolve_lua().unwrap();
     let timeout = (api.tointeger)(L, 1) as i32;
-    match net_recv_frame(timeout) {
-        Ok((ftype, payload)) => {
-            (api.pushinteger)(L, ftype as isize);
-            (api.pushlstring)(L, payload.as_ptr(), payload.len());
-            2
+    let total = timeout.max(0) as u64;
+    let deadline = GetTickCount64() + total;
+    loop {
+        let now = GetTickCount64();
+        let rem = if total == 0 {
+            0
+        } else if now >= deadline {
+            return push_result_err(L, api, "timeout");
+        } else {
+            (deadline - now).min(i32::MAX as u64) as i32
+        };
+        match net_recv_frame(rem) {
+            Ok((ftype, payload)) => {
+                if ftype == FRAME_AUDIO_NET {
+                    // Media audio for multiplayer (Steam P2P fan-out): consumed
+                    // here, never exposed to the Lua bridge.
+                    audio_host_chunk(payload);
+                    continue;
+                }
+                (api.pushinteger)(L, ftype as isize);
+                (api.pushlstring)(L, payload.as_ptr(), payload.len());
+                return 2;
+            }
+            Err(e) => {
+                if e == "timeout" && total > 0 && GetTickCount64() < deadline {
+                    continue;
+                }
+                return push_result_err(L, api, &e);
+            }
         }
-        Err(e) => push_result_err(L, api, &e),
     }
 }
 
@@ -651,6 +676,864 @@ unsafe extern "C" fn lua_scx_hex_decode(L: *mut c_void) -> i32 {
     1
 }
 
+// ---------------------------------------------------------------- Steam P2P audio
+//
+// Multiplayer audio transport. The world host's DLL receives Opus/Ogg audio
+// chunks from its scx-host (FRAME_AUDIO_NET frames on the Lua connection) and
+// fans them out to clients over Steam's P2P API (legacy ISteamNetworking v006
+// from the game's steam_api64.dll, relay allowed). A client DLL connects to
+// the host's SteamID, receives the chunks and feeds them to its own local
+// scx-host (a second localhost connection), which decodes and plays them on
+// the client's sound card. See host/src/media.rs `net_client_conn`.
+
+use std::collections::{HashMap, VecDeque};
+
+const FRAME_AUDIO_NET: u8 = 0x41;
+const FRAME_JSON_WIRE: u8 = 1;
+const AUDIO_CH: i32 = 3;
+const PKT_HELLO: u8 = 1;
+const PKT_HELLO_ACK: u8 = 2;
+const PKT_AUDIO: u8 = 3;
+const PKT_BYE: u8 = 4;
+const P2P_RELIABLE: i32 = 2;
+const PEER_TIMEOUT_MS: u64 = 7000;
+const MAX_FRAG: usize = 800;
+
+struct SteamFns {
+    net: *mut c_void,
+    user: *mut c_void,
+    get_steam_id: unsafe extern "C" fn(*mut c_void) -> u64,
+    send_p2p: unsafe extern "C" fn(*mut c_void, u64, *const u8, u32, i32, i32) -> u8,
+    is_avail: unsafe extern "C" fn(*mut c_void, *mut u32, i32) -> u8,
+    read_p2p: unsafe extern "C" fn(*mut c_void, *mut u8, u32, *mut u32, *mut u64, i32) -> u8,
+    accept_p2p: unsafe extern "C" fn(*mut c_void, u64) -> u8,
+    close_p2p: unsafe extern "C" fn(*mut c_void, u64) -> u8,
+    allow_relay: unsafe extern "C" fn(*mut c_void, u8) -> u8,
+}
+unsafe impl Send for SteamFns {}
+unsafe impl Sync for SteamFns {}
+
+static STEAM: OnceLock<Result<SteamFns, String>> = OnceLock::new();
+
+unsafe fn steam() -> Result<&'static SteamFns, String> {
+    let r = STEAM.get_or_init(|| {
+        let h = GetModuleHandleW(wide("steam_api64.dll").as_ptr());
+        if h.is_null() {
+            return Err("steam_api64.dll is not loaded in the game process".to_string());
+        }
+        macro_rules! proc {
+            ($name:literal, $t:ty) => {{
+                let p = GetProcAddress(h, concat!($name, "\0").as_bytes().as_ptr());
+                if p.is_null() {
+                    return Err(format!("steam export missing: {}", $name));
+                }
+                std::mem::transmute::<*const c_void, $t>(p)
+            }};
+        }
+        let get_net: unsafe extern "C" fn() -> *mut c_void =
+            proc!("SteamAPI_SteamNetworking_v006", unsafe extern "C" fn() -> *mut c_void);
+        let get_user: unsafe extern "C" fn() -> *mut c_void =
+            proc!("SteamAPI_SteamUser_v021", unsafe extern "C" fn() -> *mut c_void);
+        let get_steam_id =
+            proc!("SteamAPI_ISteamUser_GetSteamID", unsafe extern "C" fn(*mut c_void) -> u64);
+        let send_p2p = proc!(
+            "SteamAPI_ISteamNetworking_SendP2PPacket",
+            unsafe extern "C" fn(*mut c_void, u64, *const u8, u32, i32, i32) -> u8
+        );
+        let is_avail = proc!(
+            "SteamAPI_ISteamNetworking_IsP2PPacketAvailable",
+            unsafe extern "C" fn(*mut c_void, *mut u32, i32) -> u8
+        );
+        let read_p2p = proc!(
+            "SteamAPI_ISteamNetworking_ReadP2PPacket",
+            unsafe extern "C" fn(*mut c_void, *mut u8, u32, *mut u32, *mut u64, i32) -> u8
+        );
+        let accept_p2p = proc!(
+            "SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser",
+            unsafe extern "C" fn(*mut c_void, u64) -> u8
+        );
+        let close_p2p = proc!(
+            "SteamAPI_ISteamNetworking_CloseP2PSessionWithUser",
+            unsafe extern "C" fn(*mut c_void, u64) -> u8
+        );
+        let allow_relay = proc!(
+            "SteamAPI_ISteamNetworking_AllowP2PPacketRelay",
+            unsafe extern "C" fn(*mut c_void, u8) -> u8
+        );
+        let net = get_net();
+        let user = get_user();
+        if net.is_null() || user.is_null() {
+            return Err("steam networking/user interface unavailable".to_string());
+        }
+        Ok(SteamFns {
+            net,
+            user,
+            get_steam_id,
+            send_p2p,
+            is_avail,
+            read_p2p,
+            accept_p2p,
+            close_p2p,
+            allow_relay,
+        })
+    });
+    match r {
+        Ok(f) => Ok(f),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+unsafe fn steam_id_u64() -> Result<u64, String> {
+    let f = steam()?;
+    let id = (f.get_steam_id)(f.user);
+    if id == 0 {
+        return Err("Steam user is not logged in".to_string());
+    }
+    Ok(id)
+}
+
+struct Peer {
+    last_seen: u64,
+    needs_hdr: bool,
+}
+
+struct AudioState {
+    host_mode: bool,
+    host_dirty: bool,
+    host_hdr: Vec<u8>,
+    host_hdr_ready: bool,
+    host_parse_buf: Vec<u8>,
+    host_pages_seen: u32,
+    host_chunks_emitted: u64,
+    host_tx: VecDeque<Vec<u8>>,
+    host_tx_ok: u64,
+    host_tx_err: u64,
+    peers: HashMap<u64, Peer>,
+    // client side
+    client_active: bool,
+    client_needs_cleanup: bool,
+    client_pending_join: Option<(u64, u32, i64)>,
+    client_host: u64,
+    client_cid: u32,
+    client_delay_manual: i64,
+    client_got_ack: bool,
+    client_hello_sent: u64,
+    client_last_hello: u64,
+    client_rtt_ms: u32,
+    client_game_ping_ms: u32,
+    client_rx_bytes: u64,
+    client_audio_seen: bool,
+    client_accepted: bool,
+    audio_sock: Option<usize>,
+    audio_sock_next_try: u64,
+    delay_sent: i32,
+    pending_gain: Option<f32>,
+    gain_sent: f32,
+    last_err: String,
+    last_status_log: u64,
+    worker_started: bool,
+}
+
+impl AudioState {
+    fn new() -> Self {
+        AudioState {
+            host_mode: false,
+            host_dirty: false,
+            host_hdr: Vec::new(),
+            host_hdr_ready: false,
+            host_parse_buf: Vec::new(),
+            host_pages_seen: 0,
+            host_chunks_emitted: 0,
+            host_tx: VecDeque::new(),
+            host_tx_ok: 0,
+            host_tx_err: 0,
+            peers: HashMap::new(),
+            client_active: false,
+            client_needs_cleanup: false,
+            client_pending_join: None,
+            client_host: 0,
+            client_cid: 0,
+            client_delay_manual: -1,
+            client_got_ack: false,
+            client_hello_sent: 0,
+            client_last_hello: 0,
+            client_rtt_ms: 0,
+            client_game_ping_ms: 0,
+            client_rx_bytes: 0,
+            client_audio_seen: false,
+            client_accepted: false,
+            audio_sock: None,
+            audio_sock_next_try: 0,
+            delay_sent: -9999,
+            pending_gain: None,
+            gain_sent: 1.0,
+            last_err: String::new(),
+            last_status_log: 0,
+            worker_started: false,
+        }
+    }
+}
+
+static AUDIO: OnceLock<Mutex<AudioState>> = OnceLock::new();
+
+fn audio_state() -> &'static Mutex<AudioState> {
+    AUDIO.get_or_init(|| Mutex::new(AudioState::new()))
+}
+
+unsafe fn ensure_audio_worker() {
+    let spawn = {
+        let mut st = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        if st.worker_started {
+            false
+        } else {
+            st.worker_started = true;
+            true
+        }
+    };
+    if spawn {
+        let _ = std::thread::Builder::new()
+            .name("scx-audio".to_string())
+            .spawn(|| audio_worker());
+    }
+}
+
+unsafe fn sock_send_all(s: usize, data: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < data.len() {
+        let k = send(s, data[off..].as_ptr(), (data.len() - off) as i32, 0);
+        if k <= 0 {
+            return false;
+        }
+        off += k as usize;
+    }
+    true
+}
+
+unsafe fn write_audio_frame(s: usize, ftype: u8, payload: &[u8]) -> bool {
+    let n = (payload.len() + 1) as u32;
+    let mut hdr = [0u8; 5];
+    hdr[0..4].copy_from_slice(&n.to_be_bytes());
+    hdr[4] = ftype;
+    if !sock_send_all(s, &hdr) {
+        return false;
+    }
+    if payload.is_empty() {
+        return true;
+    }
+    sock_send_all(s, payload)
+}
+
+unsafe fn send_fragmented(f: &SteamFns, peer: u64, kind: u8, data: &[u8], st: &mut AudioState) {
+    if data.is_empty() {
+        return;
+    }
+    let mut off = 0usize;
+    let mut pkt: Vec<u8> = Vec::with_capacity(MAX_FRAG + 1);
+    while off < data.len() {
+        let n = (data.len() - off).min(MAX_FRAG);
+        pkt.clear();
+        pkt.push(kind);
+        pkt.extend_from_slice(&data[off..off + n]);
+        let ok =
+            (f.send_p2p)(f.net, peer, pkt.as_ptr(), pkt.len() as u32, P2P_RELIABLE, AUDIO_CH) != 0;
+        if ok {
+            st.host_tx_ok += 1;
+        } else {
+            st.host_tx_err += 1;
+        }
+        off += n;
+    }
+}
+
+fn client_effective_delay(st: &AudioState) -> i32 {
+    if st.client_delay_manual >= 0 {
+        return st.client_delay_manual.clamp(0, 2000) as i32;
+    }
+    // Auto: compensate for the video path through the game's display sync
+    // (game network ping + ~2 ticks of sync buffering) versus the Steam P2P
+    // audio path (measured hello round trip).
+    if st.client_game_ping_ms > 0 {
+        let rtt = st.client_rtt_ms as i64;
+        let base = ((st.client_game_ping_ms as i64 - rtt) / 2).max(0) + 33;
+        return base.clamp(0, 600) as i32;
+    }
+    if st.client_got_ack {
+        return 90;
+    }
+    120
+}
+
+unsafe fn client_begin(st: &mut AudioState, host: u64, cid: u32, delay: i64) {
+    st.client_host = host;
+    st.client_cid = cid;
+    st.client_delay_manual = delay;
+    st.client_got_ack = false;
+    st.client_rtt_ms = 0;
+    st.client_hello_sent = 0;
+    st.client_last_hello = 0;
+    st.client_audio_seen = false;
+    st.client_accepted = false;
+    st.client_rx_bytes = 0;
+    st.delay_sent = -9999;
+    st.gain_sent = 1.0;
+    st.audio_sock_next_try = 0;
+    st.client_active = true;
+}
+
+/// Opens the local audio connection to scx-host on first data (delayMs is
+/// known by then: HELLO_ACK RTT and game ping arrive before audio usually).
+unsafe fn client_audio_write(st: &mut AudioState, now: u64, data: &[u8]) {
+    if st.audio_sock.is_none() {
+        if now < st.audio_sock_next_try {
+            return;
+        }
+        let s = socket(2, 1, 0);
+        if s == usize::MAX || s == 0 {
+            st.audio_sock_next_try = now + 500;
+            return;
+        }
+        let one: u32 = 1;
+        let _ = setsockopt(s, 6, 1, &one as *const u32 as *const u8, 4);
+        let sin = SockAddrIn {
+            sin_family: 2,
+            sin_port: HOST_PORT.to_be(),
+            sin_addr: [127, 0, 0, 1],
+            sin_zero: [0; 8],
+        };
+        let rc = connect(s, &sin, std::mem::size_of::<SockAddrIn>() as i32);
+        if rc != 0 {
+            closesocket(s);
+            st.audio_sock_next_try = now + 500;
+            return;
+        }
+        let delay = client_effective_delay(st);
+        let open = format!(
+            "{{\"t\":\"audio_net_open\",\"cid\":{},\"delayMs\":{}}}",
+            st.client_cid, delay
+        );
+        if !write_audio_frame(s, FRAME_JSON_WIRE, open.as_bytes()) {
+            closesocket(s);
+            st.audio_sock_next_try = now + 500;
+            return;
+        }
+        st.audio_sock = Some(s);
+        st.delay_sent = delay;
+        st.gain_sent = 1.0;
+        dbg(&format!(
+            "audio client: connected to local host (delayMs={})",
+            delay
+        ));
+    }
+    let s = match st.audio_sock {
+        Some(s) => s,
+        None => return,
+    };
+    if !write_audio_frame(s, FRAME_AUDIO_NET, data) {
+        closesocket(s);
+        st.audio_sock = None;
+        st.audio_sock_next_try = now + 300;
+        dbg("audio client: local host connection lost");
+    }
+}
+
+unsafe fn client_flush_control(st: &mut AudioState) {
+    let s = match st.audio_sock {
+        Some(s) => s,
+        None => return,
+    };
+    let delay = client_effective_delay(st);
+    if delay != st.delay_sent {
+        let msg = format!("{{\"t\":\"audio_delay\",\"ms\":{}}}", delay);
+        if write_audio_frame(s, FRAME_JSON_WIRE, msg.as_bytes()) {
+            st.delay_sent = delay;
+        }
+    }
+    if let Some(g) = st.pending_gain.take() {
+        let msg = format!("{{\"t\":\"audio_gain\",\"g\":{:.3}}}", g);
+        if write_audio_frame(s, FRAME_JSON_WIRE, msg.as_bytes()) {
+            st.gain_sent = g;
+        } else {
+            st.pending_gain = Some(g);
+        }
+    }
+}
+
+unsafe fn audio_worker() {
+    dbg("audio worker started");
+    let mut pkt_buf = vec![0u8; 4096];
+    let mut relay_set = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let now = GetTickCount64();
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st: &mut AudioState = &mut guard;
+        if !st.host_mode && !st.client_active && !st.client_needs_cleanup && !st.host_dirty {
+            continue;
+        }
+        let f = match steam() {
+            Ok(f) => f,
+            Err(e) => {
+                if st.last_err != e {
+                    st.last_err = e.clone();
+                    dbg(&format!("audio: steam unavailable: {}", e));
+                }
+                continue;
+            }
+        };
+        if !relay_set {
+            (f.allow_relay)(f.net, 1);
+            relay_set = true;
+        }
+        if st.host_mode {
+            // --- inbound packets from clients (HELLO keepalive) ---
+            loop {
+                let mut sz: u32 = 0;
+                if (f.is_avail)(f.net, &mut sz, AUDIO_CH) == 0 {
+                    break;
+                }
+                let mut got: u32 = 0;
+                let mut remote: u64 = 0;
+                if (f.read_p2p)(
+                    f.net,
+                    pkt_buf.as_mut_ptr(),
+                    pkt_buf.len() as u32,
+                    &mut got,
+                    &mut remote,
+                    AUDIO_CH,
+                ) == 0
+                {
+                    break;
+                }
+                let pkt_len = got as usize;
+                if pkt_len == 0 || remote == 0 {
+                    continue;
+                }
+                let kind = pkt_buf[0];
+                if kind == PKT_HELLO {
+                    if !st.peers.contains_key(&remote) {
+                        let _ = (f.accept_p2p)(f.net, remote);
+                        let needs_hdr = st.host_hdr_ready && st.host_chunks_emitted > 0;
+                        st.peers.insert(
+                            remote,
+                            Peer {
+                                last_seen: now,
+                                needs_hdr,
+                            },
+                        );
+                        dbg(&format!(
+                            "audio host: peer accepted {} (needs_hdr={})",
+                            remote, needs_hdr
+                        ));
+                    }
+                    if let Some(p) = st.peers.get_mut(&remote) {
+                        p.last_seen = now;
+                    }
+                    let ack = [PKT_HELLO_ACK];
+                    let _ = (f.send_p2p)(
+                        f.net,
+                        remote,
+                        ack.as_ptr(),
+                        1,
+                        P2P_RELIABLE,
+                        AUDIO_CH,
+                    );
+                } else if kind == PKT_BYE {
+                    if st.peers.remove(&remote).is_some() {
+                        let _ = (f.close_p2p)(f.net, remote);
+                        dbg(&format!("audio host: peer left {}", remote));
+                    }
+                }
+            }
+            // --- drop stale peers ---
+            let stale: Vec<u64> = st
+                .peers
+                .iter()
+                .filter(|(_, p)| now.saturating_sub(p.last_seen) > PEER_TIMEOUT_MS)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale {
+                st.peers.remove(&k);
+                let _ = (f.close_p2p)(f.net, k);
+                dbg(&format!("audio host: peer timeout {}", k));
+            }
+            // --- fan out queued audio chunks ---
+            let chunks: Vec<Vec<u8>> = st.host_tx.drain(..).collect();
+            if !chunks.is_empty() {
+                let hdr = st.host_hdr.clone();
+                let peers: Vec<u64> = st.peers.keys().copied().collect();
+                for chunk in chunks {
+                    st.host_chunks_emitted += 1;
+                    for &peer in &peers {
+                        let send_hdr = st
+                            .peers
+                            .get(&peer)
+                            .map(|p| p.needs_hdr)
+                            .unwrap_or(false);
+                        if send_hdr {
+                            if !hdr.is_empty() {
+                                send_fragmented(f, peer, PKT_AUDIO, &hdr, &mut *st);
+                            }
+                            if let Some(p) = st.peers.get_mut(&peer) {
+                                p.needs_hdr = false;
+                            }
+                        }
+                        send_fragmented(f, peer, PKT_AUDIO, &chunk, &mut *st);
+                    }
+                }
+            }
+            if now.saturating_sub(st.last_status_log) >= 3000 && !st.peers.is_empty() {
+                st.last_status_log = now;
+                dbg(&format!(
+                    "audio host: peers={} emitted={} tx_ok={} tx_err={}",
+                    st.peers.len(),
+                    st.host_chunks_emitted,
+                    st.host_tx_ok,
+                    st.host_tx_err
+                ));
+            }
+        } else if st.host_dirty {
+            let peers: Vec<u64> = st.peers.keys().copied().collect();
+            for p in peers {
+                let _ = (f.close_p2p)(f.net, p);
+            }
+            st.peers.clear();
+            st.host_tx.clear();
+            st.host_hdr.clear();
+            st.host_hdr_ready = false;
+            st.host_parse_buf.clear();
+            st.host_pages_seen = 0;
+            st.host_chunks_emitted = 0;
+            st.host_dirty = false;
+            dbg("audio host: stopped");
+        }
+        if st.client_active {
+            let host = st.client_host;
+            // HELLO: starts the session, measures RTT, keeps the peer alive
+            let hello_period = if st.client_got_ack && st.client_audio_seen {
+                1000
+            } else {
+                400
+            };
+            if st.client_last_hello == 0 || now.saturating_sub(st.client_last_hello) >= hello_period
+            {
+                let hello = [PKT_HELLO];
+                let ok = (f.send_p2p)(
+                    f.net,
+                    host,
+                    hello.as_ptr(),
+                    1,
+                    P2P_RELIABLE,
+                    AUDIO_CH,
+                ) != 0;
+                if !ok && st.last_err != "send_p2p hello failed" {
+                    st.last_err = "send_p2p hello failed".to_string();
+                    dbg("audio client: send hello failed");
+                }
+                if !st.client_got_ack || !st.client_audio_seen {
+                    st.client_hello_sent = now;
+                }
+                st.client_last_hello = now;
+            }
+            // inbound packets from the host
+            loop {
+                let mut sz: u32 = 0;
+                if (f.is_avail)(f.net, &mut sz, AUDIO_CH) == 0 {
+                    break;
+                }
+                let mut got: u32 = 0;
+                let mut remote: u64 = 0;
+                if (f.read_p2p)(
+                    f.net,
+                    pkt_buf.as_mut_ptr(),
+                    pkt_buf.len() as u32,
+                    &mut got,
+                    &mut remote,
+                    AUDIO_CH,
+                ) == 0
+                {
+                    break;
+                }
+                let pkt_len = got as usize;
+                if pkt_len == 0 || remote != host {
+                    continue;
+                }
+                if !st.client_accepted {
+                    let _ = (f.accept_p2p)(f.net, host);
+                    st.client_accepted = true;
+                }
+                let kind = pkt_buf[0];
+                if kind == PKT_HELLO_ACK {
+                    if !st.client_got_ack {
+                        let rtt = now.saturating_sub(st.client_hello_sent).max(1);
+                        st.client_rtt_ms = rtt.min(5000) as u32;
+                        st.client_got_ack = true;
+                        dbg(&format!("audio client: hello_ack rtt={}ms", rtt));
+                    }
+                } else if kind == PKT_AUDIO {
+                    if !st.client_audio_seen {
+                        st.client_audio_seen = true;
+                        dbg(&format!(
+                            "audio client: first audio packet ({} bytes, ping_game={}ms rtt={}ms)",
+                            pkt_len - 1,
+                            st.client_game_ping_ms,
+                            st.client_rtt_ms
+                        ));
+                    }
+                    st.client_rx_bytes += (pkt_len - 1) as u64;
+                    let payload = pkt_buf[1..pkt_len].to_vec();
+                    client_audio_write(st, now, &payload);
+                }
+            }
+            client_flush_control(st);
+            if now.saturating_sub(st.last_status_log) >= 3000 && st.client_audio_seen {
+                st.last_status_log = now;
+                dbg(&format!(
+                    "audio client: rx_bytes={} rtt={} ping_game={} delay={} sock={}",
+                    st.client_rx_bytes,
+                    st.client_rtt_ms,
+                    st.client_game_ping_ms,
+                    client_effective_delay(st),
+                    st.audio_sock.is_some()
+                ));
+            }
+        } else if st.client_needs_cleanup {
+            if let Some(s) = st.audio_sock.take() {
+                closesocket(s);
+            }
+            if st.client_host != 0 {
+                let _ = (f.close_p2p)(f.net, st.client_host);
+            }
+            st.client_host = 0;
+            st.client_got_ack = false;
+            st.client_audio_seen = false;
+            st.client_rx_bytes = 0;
+            st.client_needs_cleanup = false;
+            dbg("audio client: stopped");
+            if let Some((host, cid, delay)) = st.client_pending_join.take() {
+                client_begin(st, host, cid, delay);
+            }
+        }
+    }
+}
+
+/// Called from the Lua recv path for each FRAME_AUDIO_NET frame coming from
+/// the host-side scx-host (Opus/Ogg pages of the media audio).
+unsafe fn audio_host_chunk(payload: Vec<u8>) {
+    let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+    let st: &mut AudioState = &mut guard;
+    // Capture the Ogg headers (OpusHead + OpusTags pages) from stream start.
+    if !st.host_hdr_ready {
+        st.host_parse_buf.extend_from_slice(&payload);
+        loop {
+            let (action, total) = {
+                let buf = &st.host_parse_buf;
+                if buf.len() < 27 {
+                    (0u8, 0usize)
+                } else if &buf[0..4] != b"OggS" {
+                    (2u8, 0usize)
+                } else {
+                    let nseg = buf[26] as usize;
+                    if buf.len() < 27 + nseg {
+                        (0u8, 0usize)
+                    } else {
+                        let mut plen = 0usize;
+                        for b in &buf[27..27 + nseg] {
+                            plen += *b as usize;
+                        }
+                        let total = 27 + nseg + plen;
+                        if buf.len() < total {
+                            (0u8, 0usize)
+                        } else {
+                            (1u8, total)
+                        }
+                    }
+                }
+            };
+            if action == 0 {
+                break;
+            }
+            if action == 2 {
+                st.host_hdr_ready = true;
+                st.host_parse_buf.clear();
+                break;
+            }
+            let page: Vec<u8> = st.host_parse_buf.drain(..total).collect();
+            st.host_hdr.extend_from_slice(&page);
+            st.host_pages_seen += 1;
+            if st.host_pages_seen >= 2 {
+                st.host_hdr_ready = true;
+                st.host_parse_buf.clear();
+                break;
+            }
+        }
+    }
+    if !st.host_mode {
+        return;
+    }
+    while st.host_tx.len() >= 600 {
+        st.host_tx.pop_front();
+    }
+    st.host_tx.push_back(payload);
+}
+
+// ---- Lua natives for the audio transport ----
+
+unsafe extern "C" fn lua_scx_steam_id(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    match steam_id_u64() {
+        Ok(id) => {
+            let s = id.to_string();
+            (api.pushlstring)(L, s.as_ptr(), s.len());
+            1
+        }
+        Err(e) => push_result_err(L, api, &e),
+    }
+}
+
+unsafe extern "C" fn lua_scx_audio_host(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    let on = (api.tointeger)(L, 1) != 0;
+    ensure_audio_worker();
+    {
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st: &mut AudioState = &mut guard;
+        if on {
+            if !st.host_mode {
+                st.host_mode = true;
+                st.host_dirty = false;
+                st.host_tx.clear();
+                st.host_chunks_emitted = if st.host_hdr_ready { 1 } else { 0 };
+                for p in st.peers.values_mut() {
+                    p.needs_hdr = false;
+                }
+                dbg("audio host: enabled");
+            }
+        } else if st.host_mode {
+            st.host_mode = false;
+            st.host_dirty = true;
+        }
+    }
+    (api.pushboolean)(L, 1);
+    1
+}
+
+unsafe extern "C" fn lua_scx_audio_net_join(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    let host_s = match lua_string(L, api, 1) {
+        Some(v) => v,
+        None => return push_result_err(L, api, "host steam id expected"),
+    };
+    let host_str = String::from_utf8_lossy(&host_s).trim().to_string();
+    let host: u64 = match host_str.parse::<u64>() {
+        Ok(v) if v != 0 => v,
+        _ => return push_result_err(L, api, "bad steam id"),
+    };
+    let cid = (api.tointeger)(L, 2) as u32;
+    let delay = (api.tointeger)(L, 3) as i64;
+    ensure_audio_worker();
+    {
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st: &mut AudioState = &mut guard;
+        if st.client_active && st.client_host == host {
+            st.client_delay_manual = delay;
+            st.client_cid = cid;
+        } else if st.client_active || st.client_needs_cleanup {
+            st.client_pending_join = Some((host, cid, delay));
+            if st.client_active {
+                st.client_active = false;
+                st.client_needs_cleanup = true;
+            }
+        } else {
+            client_begin(st, host, cid, delay);
+            dbg(&format!(
+                "audio client: joining host {} cid={} delay={}",
+                host, cid, delay
+            ));
+        }
+    }
+    (api.pushboolean)(L, 1);
+    1
+}
+
+unsafe extern "C" fn lua_scx_audio_net_leave(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    {
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st: &mut AudioState = &mut guard;
+        st.client_pending_join = None;
+        if st.client_active {
+            st.client_active = false;
+            st.client_needs_cleanup = true;
+        }
+    }
+    (api.pushboolean)(L, 1);
+    1
+}
+
+unsafe extern "C" fn lua_scx_audio_ping(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    let ms = (api.tonumber)(L, 1);
+    if ms.is_finite() && ms >= 0.0 {
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st: &mut AudioState = &mut guard;
+        st.client_game_ping_ms = ms.min(5000.0) as u32;
+    }
+    (api.pushboolean)(L, 1);
+    1
+}
+
+unsafe extern "C" fn lua_scx_audio_gain(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    let g = (api.tonumber)(L, 1);
+    let g = if g.is_finite() {
+        g.clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let json = format!("{{\"t\":\"audio_gain\",\"g\":{:.3}}}", g);
+    // Host: the main Lua connection to scx-host is open; send it there.
+    // Client: queue it for the audio connection (worker sends it).
+    let main_open = match net().lock() {
+        Ok(s) => s.sock.is_some(),
+        Err(p) => p.into_inner().sock.is_some(),
+    };
+    if main_open {
+        let _ = net_send_frame(FRAME_JSON_WIRE, json.as_bytes());
+    } else {
+        let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_gain = Some(g);
+    }
+    (api.pushboolean)(L, 1);
+    1
+}
+
+unsafe extern "C" fn lua_scx_audio_status(L: *mut c_void) -> i32 {
+    let api = resolve_lua().unwrap();
+    let s = {
+        let guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st = &*guard;
+        format!(
+            "host_mode={} peers={} emitted={} tx_ok={} tx_err={} hdr={} | client_active={} host={} rtt={} ping={} delay={} sock={} rx={} err={}",
+            st.host_mode,
+            st.peers.len(),
+            st.host_chunks_emitted,
+            st.host_tx_ok,
+            st.host_tx_err,
+            st.host_hdr_ready,
+            st.client_active,
+            st.client_host,
+            st.client_rtt_ms,
+            st.client_game_ping_ms,
+            client_effective_delay(st),
+            st.audio_sock.is_some(),
+            st.client_rx_bytes,
+            st.last_err
+        )
+    };
+    (api.pushlstring)(L, s.as_ptr(), s.len());
+    1
+}
+
 unsafe fn inject_scx(L: *mut c_void) {
     let api = match resolve_lua() {
         Some(a) => a,
@@ -660,8 +1543,8 @@ unsafe fn inject_scx(L: *mut c_void) {
     if (api.lua_type)(L, -1) != 5 {
         return;
     }
-    (api.createtable)(L, 0, 14);
-    let fields: [(&[u8], LuaCFn); 14] = [
+    (api.createtable)(L, 0, 21);
+    let fields: [(&[u8], LuaCFn); 21] = [
         (b"connect\0", lua_scx_connect),
         (b"is_open\0", lua_scx_is_open),
         (b"close\0", lua_scx_close),
@@ -676,6 +1559,13 @@ unsafe fn inject_scx(L: *mut c_void) {
         (b"screen_reset\0", lua_scx_screen_reset),
         (b"b91_encode\0", lua_scx_b91_encode),
         (b"b91_decode\0", lua_scx_b91_decode),
+        (b"steam_id\0", lua_scx_steam_id),
+        (b"audio_host\0", lua_scx_audio_host),
+        (b"audio_net_join\0", lua_scx_audio_net_join),
+        (b"audio_net_leave\0", lua_scx_audio_net_leave),
+        (b"audio_ping\0", lua_scx_audio_ping),
+        (b"audio_gain\0", lua_scx_audio_gain),
+        (b"audio_status\0", lua_scx_audio_status),
     ];
     for (name, f) in fields {
         (api.pushcclosure)(L, f, 0);
@@ -1885,6 +2775,35 @@ unsafe extern "system" fn launcher(_param: *mut c_void) -> DWORD {
         let h = H_PROCESS.load(Ordering::SeqCst);
         if h.is_null() {
             break;
+        }
+        // One-shot diagnostic: confirm the game's steam_api64.dll exposes the
+        // P2P audio interfaces in this process (logged to scxbridge_dbg.log).
+        {
+            static STEAM_DIAG: AtomicBool = AtomicBool::new(false);
+            if !STEAM_DIAG.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    for attempt in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        if DETACHED.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match steam_id_u64() {
+                            Ok(id) => {
+                                dbg(&format!(
+                                    "steam diag: ok id={} (attempt {})",
+                                    id, attempt
+                                ));
+                                break;
+                            }
+                            Err(e) => {
+                                if attempt == 5 {
+                                    dbg(&format!("steam diag: FAILED {}", e));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         let started = GetTickCount64();
         WaitForSingleObject(h, INFINITE);

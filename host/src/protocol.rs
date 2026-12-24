@@ -8,6 +8,9 @@ pub const FRAME_JSON: u8 = 1;
 pub const FRAME_BIN: u8 = 2;
 #[allow(dead_code)]
 pub const FRAME_BLOB: u8 = 3;
+/// Ogg/Opus audio chunks from the media player (host -> game DLL) and
+/// game DLL -> local scx-host audio connection (client net playback).
+pub const FRAME_AUDIO_NET: u8 = 0x41;
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 pub fn write_frame(stream: &mut TcpStream, ftype: u8, payload: &[u8]) -> io::Result<()> {

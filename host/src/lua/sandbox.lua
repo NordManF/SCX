@@ -2157,7 +2157,12 @@ local function build_sc(e)
     -- ------------------------------------------------------------------
     sc.player = {
         -- play(urlOrVideoId[, { display = displayProxy, speaker = speakerProxy,
-        --                       audio = "pc" | "speaker" | "both" | "none" }])
+        --                       audio = "speaker" | "pc" | "net" | "both" | "none",
+        --                       audioDelay = seconds }])
+        -- audio = "net": local playback on this PC + stream to all clients over
+        -- Steam P2P (each client plays it on its own sound card, volume fades
+        -- with distance from the display). audioDelay shifts client audio
+        -- later; omitted/-1 = automatic.
         play = function(urlOrId, opts)
             if _type(urlOrId) ~= "string" or urlOrId == "" then
                 _error("sc.player.play(urlOrId[, opts]): url or video id expected", 2)
@@ -2182,10 +2187,18 @@ local function build_sc(e)
             if not HOST.player_start then _error("sc.player unavailable", 2) end
             local audio = opts.audio
             if audio == nil then audio = "speaker" end
-            if audio ~= "pc" and audio ~= "speaker" and audio ~= "both" and audio ~= "none" then
-                _error("sc.player.play: opts.audio must be 'pc', 'speaker', 'both' or 'none'", 2)
+            if audio ~= "speaker" and audio ~= "pc" and audio ~= "net"
+                and audio ~= "both" and audio ~= "none" then
+                _error("sc.player.play: opts.audio must be 'speaker', 'pc', 'net', 'both' or 'none'", 2)
             end
-            local ok, res = _pcall(HOST.player_start, url, did, w, h, sid, audio)
+            local delay_ms = -1
+            if opts.audioDelay ~= nil then
+                local d = tonumber(opts.audioDelay)
+                if d == nil then _error("sc.player.play: opts.audioDelay must be a number (seconds)", 2) end
+                delay_ms = math.floor(d * 1000 + 0.5)
+                if delay_ms < 0 then delay_ms = -1 end
+            end
+            local ok, res = _pcall(HOST.player_start, url, did, w, h, sid, audio, delay_ms)
             if ok then return res end
             return nil, _tostring(res)
         end,
@@ -2198,6 +2211,18 @@ local function build_sc(e)
                 if ok then return st end
             end
             return "unavailable"
+        end,
+        -- setAudioDelay(seconds): shift client audio later while playing
+        -- (negative = back to automatic).
+        setAudioDelay = function(seconds)
+            if not HOST.player_set_delay then return nil, "unavailable" end
+            local d = tonumber(seconds)
+            if d == nil then return nil, "seconds expected" end
+            local ms = math.floor(d * 1000 + 0.5)
+            if ms < 0 then ms = -1 end
+            local ok, res = _pcall(HOST.player_set_delay, ms)
+            if ok then return true end
+            return nil, _tostring(res)
         end,
     }
 

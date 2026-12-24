@@ -1509,13 +1509,14 @@ fn make_host(
             "player_start",
             lua.create_function(
                 move |_lua,
-                      (url, display_id, w, h, speaker_id, audio_mode): (
+                      (url, display_id, w, h, speaker_id, audio_mode, audio_delay_ms): (
                     String,
                     u32,
                     u32,
                     u32,
                     Option<u32>,
                     Option<String>,
+                    Option<i64>,
                 )| {
                     crate::media::start_with_audio(
                         cid,
@@ -1525,6 +1526,7 @@ fn make_host(
                         h,
                         speaker_id,
                         audio_mode.as_deref().unwrap_or("pc"),
+                        audio_delay_ms.unwrap_or(-1),
                     )
                     .map_err(a_err)
                 },
@@ -1540,6 +1542,13 @@ fn make_host(
         t.set(
             "player_status",
             lua.create_function(move |_lua, _: ()| Ok(crate::media::status(cid)))?,
+        )?;
+        t.set(
+            "player_set_delay",
+            lua.create_function(move |_lua, ms: i64| {
+                crate::media::set_delay(cid, ms);
+                Ok(())
+            })?,
         )?;
     }
     {

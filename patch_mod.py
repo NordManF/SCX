@@ -46,6 +46,206 @@ def replace_once(text, old, new, label):
     return text.replace(old, new, 1)
 
 
+SCX_AUDIO_LUA = r'''
+-- SCX: multiplayer audio (Steam P2P) + distance attenuation ------------------
+-- Host computer: polls the host for an active net-audio session and tells
+-- every player where the display (audio source) is; clients join the audio
+-- stream over Steam P2P and fade its volume with distance from the display.
+local SCX_AUDIO_MIN_DIST = 3
+local SCX_AUDIO_MAX_DIST = 32
+
+local function scx_audio_backend()
+    local backend = sm.scrapcomputers and sm.scrapcomputers.backend
+    local scx = backend and backend.scx
+    if not scx then
+        pcall(dofile, "$CONTENT_DATA/Scripts/Tools/Auto/SCXBridge.lua")
+        backend = sm.scrapcomputers and sm.scrapcomputers.backend
+        scx = backend and backend.scx
+    end
+    return scx
+end
+
+local function scx_audio_display_pos(self, did)
+    local pos = self.shape and self.shape.worldPosition
+    if not (did and self.interactable) then return pos end
+    local ct = sm.interactable and sm.interactable.connectionType
+    local flags = ct and (ct.compositeIO + ct.networkingIO + ct.computerIO) or nil
+    if not flags then return pos end
+    local function find(list)
+        if not list then return nil end
+        for _, it in pairs(list) do
+            local sh = it.shape
+            if sh and sh.id == did then return sh.worldPosition end
+        end
+        return nil
+    end
+    local ok, found = pcall(function()
+        return find(self.interactable:getChildren(flags)) or find(self.interactable:getParents(flags))
+    end)
+    if ok and found then return found end
+    return pos
+end
+
+function ComputerClass:sv_scxAudioNetTick()
+    local scx = scx_audio_backend()
+    if not (scx and scx.request) then return end
+    local tick = sm.game.getServerTick()
+    local activeish = self.sv.scxAudioNet ~= nil or self.sv.lastActive == true
+    if self.sv.scxAudioNextPoll and tick < self.sv.scxAudioNextPoll then return end
+    self.sv.scxAudioNextPoll = tick + (activeish and 1 or 20)
+    local okq, res = pcall(scx.request, "player_net", { cid = self.shape.id }, 15)
+    if not okq or type(res) ~= "table" then return end
+    local st = self.sv.scxAudioNet
+    local active = res.ok == true and res.active == true
+    if active then
+        local steamId = scx.steam_id and scx.steam_id()
+        if steamId then
+            local did = tonumber(res.display) or 0
+            local delayMs = tonumber(res.delayMs) or -1
+            if not st then
+                st = { host = tostring(steamId), cid = self.shape.id, did = did, delay = -1, nextTick = 0 }
+                self.sv.scxAudioNet = st
+                if scx.audio_host then pcall(scx.audio_host, true) end
+            end
+            st.host = tostring(steamId)
+            st.did = did
+            local changed = (st.delay ~= delayMs)
+            st.delay = delayMs
+            if changed or tick >= (st.nextTick or 0) then
+                st.nextTick = tick + 60
+                local pos = scx_audio_display_pos(self, did)
+                local data = {
+                    host = st.host, cid = st.cid, did = did, delay = delayMs,
+                    x = pos and pos.x or 0, y = pos and pos.y or 0, z = pos and pos.z or 0,
+                    minD = SCX_AUDIO_MIN_DIST, maxD = SCX_AUDIO_MAX_DIST,
+                }
+                for _, player in pairs(sm.player.getAllPlayers()) do
+                    if sm.exists(player) then
+                        pcall(self.network.sendToClient, self.network, player, "cl_scxAudioNet", data)
+                    end
+                end
+            end
+            return
+        end
+    end
+    if st then
+        self.sv.scxAudioNet = nil
+        if scx.audio_host then pcall(scx.audio_host, false) end
+        for _, player in pairs(sm.player.getAllPlayers()) do
+            if sm.exists(player) then
+                pcall(self.network.sendToClient, self.network, player, "cl_scxAudioNetStop", { cid = self.shape.id })
+            end
+        end
+    end
+end
+
+function ComputerClass:sv_scxAudioPing(data, player)
+    if player and sm.exists(player) then
+        pcall(self.network.sendToClient, self.network, player, "cl_scxAudioPong", data)
+    end
+end
+
+function ComputerClass:cl_scxAudioNet(data)
+    if type(data) ~= "table" then return end
+    local scx = scx_audio_backend()
+    local aud = self.cl.scxAudioNet
+    local tick = sm.game.getCurrentTick()
+    if not aud then
+        aud = { gain = -1, pingAt = nil, lastPingTick = -1000000000 }
+        self.cl.scxAudioNet = aud
+    end
+    aud.host = tostring(data.host)
+    aud.cid = tonumber(data.cid) or 0
+    aud.did = tonumber(data.did) or 0
+    aud.delay = tonumber(data.delay) or -1
+    aud.x = tonumber(data.x) or 0
+    aud.y = tonumber(data.y) or 0
+    aud.z = tonumber(data.z) or 0
+    aud.minD = tonumber(data.minD) or SCX_AUDIO_MIN_DIST
+    aud.maxD = tonumber(data.maxD) or SCX_AUDIO_MAX_DIST
+    aud.lastSeen = tick
+    if sm.isHost ~= true and scx and scx.audio_net_join then
+        pcall(scx.audio_net_join, aud.host, aud.cid, aud.delay)
+    end
+end
+
+function ComputerClass:cl_scxAudioNetStop(data)
+    local aud = self.cl and self.cl.scxAudioNet
+    local cid = type(data) == "table" and tonumber(data.cid) or nil
+    if aud and cid and aud.cid ~= cid then return end
+    self:cl_scxAudioStop()
+end
+
+function ComputerClass:cl_scxAudioStop()
+    local aud = self.cl and self.cl.scxAudioNet
+    if not aud then return end
+    self.cl.scxAudioNet = nil
+    local scx = scx_audio_backend()
+    if sm.isHost ~= true and scx and scx.audio_net_leave then
+        pcall(scx.audio_net_leave)
+    end
+    if scx and scx.audio_gain then pcall(scx.audio_gain, 1) end
+end
+
+function ComputerClass:cl_scxAudioPong(data)
+    local aud = self.cl and self.cl.scxAudioNet
+    if not aud or type(data) ~= "table" then return end
+    local t0 = tonumber(data.t)
+    if not t0 then return end
+    local ticks = sm.game.getCurrentTick() - t0
+    if ticks < 0 then ticks = 0 end
+    local ms = math.floor(ticks * 16.67 + 0.5)
+    local scx = scx_audio_backend()
+    if scx and scx.audio_ping then pcall(scx.audio_ping, ms) end
+    aud.pingAt = nil
+end
+
+function ComputerClass:cl_scxAudioTick()
+    local aud = self.cl and self.cl.scxAudioNet
+    if not aud then return end
+    local tick = sm.game.getCurrentTick()
+    if tick - (aud.lastSeen or 0) > 360 then
+        self:cl_scxAudioStop()
+        return
+    end
+    local scx = scx_audio_backend()
+    if not scx then return end
+    local g = 1
+    local player = sm.localPlayer and sm.localPlayer.getPlayer()
+    local ch = player and player.character
+    if ch and sm.exists(ch) and ch.worldPosition then
+        local p = ch.worldPosition
+        local dx, dy, dz = p.x - aud.x, p.y - aud.y, p.z - aud.z
+        local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        local minD, maxD = aud.minD, aud.maxD
+        if d <= minD then
+            g = 1
+        elseif d >= maxD then
+            g = 0
+        else
+            local t = (maxD - d) / (maxD - minD)
+            g = t * t * (3 - 2 * t)
+        end
+    end
+    if math.abs(g - (aud.gain or -1)) > 0.02 and scx.audio_gain then
+        aud.gain = g
+        pcall(scx.audio_gain, g)
+    end
+    -- game-network latency for automatic client A/V sync
+    if sm.isHost ~= true then
+        if tick - (aud.lastPingTick or 0) >= 60 then
+            aud.lastPingTick = tick
+            aud.pingAt = tick
+            pcall(function()
+                self.network:sendToServer("sv_scxAudioPing", { t = tick })
+            end)
+        end
+    end
+end
+
+'''
+
+
 def patch_computer():
     rel = os.path.join("Scripts", "Computer", "Computer.lua")
     text = src_read(rel)
@@ -74,6 +274,26 @@ def patch_computer():
         "                            self.sv.luaVM:forceSetException(result:sub(63))\n",
         "                            self.sv.luaVM:forceSetException(result)\n",
         "Computer require error text",
+    )
+    # SCX: multiplayer audio (Steam P2P): server tick poll + client tick +
+    # network handlers / distance attenuation helpers.
+    text = replace_once(
+        text,
+        "function ComputerClass:server_onFixedUpdate()\n    sm.scrapcomputers.sharedTable:runTick(self)\n",
+        "function ComputerClass:server_onFixedUpdate()\n    sm.scrapcomputers.sharedTable:runTick(self)\n    self:sv_scxAudioNetTick()\n",
+        "Computer server audio tick",
+    )
+    text = replace_once(
+        text,
+        "    for _, func in pairs(self.cl.delayTick) do\n        func()\n    end\n    self.cl.delayTick = {}\n",
+        "    for _, func in pairs(self.cl.delayTick) do\n        func()\n    end\n    self.cl.delayTick = {}\n\n    self:cl_scxAudioTick()\n",
+        "Computer client audio tick",
+    )
+    text = replace_once(
+        text,
+        "sm.scrapcomputers.componentManager.toComponent(ComputerClass, nil, false, true, false, true)",
+        SCX_AUDIO_LUA + "\nsm.scrapcomputers.componentManager.toComponent(ComputerClass, nil, false, true, false, true)",
+        "Computer audio helpers",
     )
     write(rel, text)
 

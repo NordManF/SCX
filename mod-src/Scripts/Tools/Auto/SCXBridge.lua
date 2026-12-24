@@ -55,6 +55,22 @@ SCX.displays = {}
 SCX.displayInfo = {}
 SCX.stats = { req = 0, rpc = 0, errs = 0, bins = 0, bytes = 0 }
 
+-- Native audio helpers (Steam P2P multiplayer audio + distance attenuation).
+-- Provided by scxbridge.dll's injected `scx` table; nil when unavailable.
+local function native_audio_fn(name)
+    if native_scx and type(native_scx[name]) == "function" then
+        return function(...) return native_scx[name](...) end
+    end
+    return nil
+end
+SCX.steam_id = native_audio_fn("steam_id")
+SCX.audio_host = native_audio_fn("audio_host")
+SCX.audio_net_join = native_audio_fn("audio_net_join")
+SCX.audio_net_leave = native_audio_fn("audio_net_leave")
+SCX.audio_ping = native_audio_fn("audio_ping")
+SCX.audio_gain = native_audio_fn("audio_gain")
+SCX.audio_status = native_audio_fn("audio_status")
+
 local function now_ms()
     if T and T.now_ms then return T.now_ms() end
     return math.floor(os.clock() * 1000)

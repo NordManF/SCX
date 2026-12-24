@@ -340,7 +340,9 @@ end
 local function play(i)
   local it = items[i]
   if not it then return end
-  local ok, err = yt.watch(it.id)
+  -- audio = "net": real audio on this PC (fades with distance from the
+  -- display) and streamed to every player in the world over Steam P2P.
+  local ok, err = yt.watch(it.id, { audio = "net" })
   if ok then
     playing = true
     toast = nil

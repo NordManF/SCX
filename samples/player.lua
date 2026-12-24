@@ -8,7 +8,10 @@
 -- audio is approximated through the Speaker component.
 --
 -- Module API (returned table):
---   Player.play(source[, opts])   opts = { display=, speaker=, audio="speaker"|"pc"|"both"|"none", onEnd=fn(status) }
+--   Player.play(source[, opts])   opts = { display=, speaker=,
+--       audio="speaker"|"pc"|"net"|"both"|"none", audioDelay=seconds, onEnd=fn(status) }
+--       audio="net": real sound on this PC + streamed to all clients in MP
+--       (Steam P2P), fading with distance from the display.
 --   Player.stop()
 --   Player.status()               host status string
 --   Player.isPlaying()            status == "playing"
@@ -50,7 +53,9 @@ function Player.play(source, opts)
   local speaker = opts.speaker
   if speaker == nil then speaker = sc.getSpeakers()[1] end
   if not sc.player then return nil, "sc.player is not available (update scx-host)" end
-  local call_ok, ok, err = pcall(sc.player.play, source, { display = display, speaker = speaker, audio = opts.audio })
+  local call_ok, ok, err = pcall(sc.player.play, source, {
+    display = display, speaker = speaker, audio = opts.audio, audioDelay = opts.audioDelay,
+  })
   if not call_ok then return nil, tostring(ok) end
   if not ok then return nil, err end
   state.display = display

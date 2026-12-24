@@ -87,10 +87,54 @@ pub fn watch_beat() {
     }
 }
 
+/// Pushes queued media audio chunks (Opus/Ogg pages for the game DLL / Steam
+/// P2P) onto the Lua connection as FRAME_AUDIO_NET frames.
+fn flush_audio_tx(conn: &Rc<RefCell<Conn>>) -> io::Result<()> {
+    let chunks = crate::media::take_net_tx();
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let mut c = conn.borrow_mut();
+    for chunk in chunks {
+        protocol::write_frame(&mut c.stream, protocol::FRAME_AUDIO_NET, &chunk)?;
+    }
+    Ok(())
+}
+
 fn handle_client(stream: TcpStream) -> io::Result<()> {
+    let mut stream = stream;
+    // Peek the first frame to tell the Lua bridge connection from the local
+    // network-audio connection (client playback: `audio_net_open`).
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(500)))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let first = loop {
+        match protocol::read_frame(&mut stream) {
+            Ok(f) => break f,
+            Err(e)
+                if (e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut)
+                    && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if first.0 == protocol::FRAME_JSON {
+        if let Ok(v) = serde_json::from_slice::<Value>(&first.1) {
+            if v.get("t").and_then(|x| x.as_str()) == Some("audio_net_open") {
+                let _ = stream.set_read_timeout(None);
+                return crate::media::net_client_conn(stream, &v);
+            }
+        }
+    }
     let conn = Rc::new(RefCell::new(Conn::new(stream)?));
+    conn.borrow_mut().pending.push_back(first);
     let mut app = App::new(conn.clone());
     loop {
+        if let Err(_) = flush_audio_tx(&conn) {
+            return Ok(());
+        }
         let ftype;
         let data;
         {
@@ -267,9 +311,14 @@ fn main() -> io::Result<()> {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                if let Err(e) = handle_client(stream) {
-                    eprintln!("client error: {}", e);
-                }
+                // One thread per connection: the Lua bridge connection and the
+                // local network-audio connection (client playback) run at the
+                // same time on the same host.
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_client(stream) {
+                        eprintln!("client error: {}", e);
+                    }
+                });
             }
             Err(e) => eprintln!("accept error: {}", e),
         }

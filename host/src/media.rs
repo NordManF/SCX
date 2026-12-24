@@ -13,11 +13,11 @@
 //! because the mod's Speaker cannot play arbitrary PCM streams.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ struct Shared {
     state: Mutex<String>,
     latest: Mutex<Option<Frame>>,
     notes: Mutex<Vec<(f64, u32, u32)>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     seq: AtomicU64,
 }
 
@@ -46,6 +46,46 @@ struct Session {
     shared: Arc<Shared>,
     last_seq: u64,
     children: Arc<Mutex<Vec<Child>>>,
+    /// True when the session streams audio to clients (audio mode "net").
+    net: bool,
+    /// Manual audio delay in ms (-1 = auto) for client playback.
+    delay_ms: Arc<AtomicI64>,
+}
+
+/// Playback gain for PC / net audio (distance attenuation from the source
+/// block, computed in game Lua). Stored as f32 bits, 1.0 = full volume.
+static AUDIO_GAIN: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+pub fn set_gain(g: f32) {
+    let g = if g.is_finite() { g.clamp(0.0, 1.0) } else { 1.0 };
+    AUDIO_GAIN.store(g.to_bits(), Ordering::Relaxed);
+}
+
+fn gain() -> f32 {
+    f32::from_bits(AUDIO_GAIN.load(Ordering::Relaxed))
+}
+
+/// Outgoing audio chunks for the game DLL (frames of type FRAME_AUDIO_NET
+/// pushed onto the Lua connection by the host request loop).
+static NET_TX: OnceLock<Mutex<VecDeque<Vec<u8>>>> = OnceLock::new();
+const NET_TX_MAX_CHUNKS: usize = 600;
+
+fn net_tx() -> &'static Mutex<VecDeque<Vec<u8>>> {
+    NET_TX.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn net_tx_push(chunk: Vec<u8>) {
+    let mut q = net_tx().lock().unwrap_or_else(|p| p.into_inner());
+    while q.len() >= NET_TX_MAX_CHUNKS {
+        q.pop_front();
+    }
+    q.push_back(chunk);
+}
+
+/// Drains pending audio chunks (called from the host request loop).
+pub fn take_net_tx() -> Vec<Vec<u8>> {
+    let mut q = net_tx().lock().unwrap_or_else(|p| p.into_inner());
+    q.drain(..).collect()
 }
 
 pub struct Pumped {
@@ -259,6 +299,10 @@ fn ensure_ytdlp(sh: &Shared) -> Result<PathBuf, String> {
 }
 
 fn ensure_ffmpeg(sh: &Shared) -> Result<PathBuf, String> {
+    ensure_ffmpeg_impl(Some(sh))
+}
+
+fn ensure_ffmpeg_impl(sh: Option<&Shared>) -> Result<PathBuf, String> {
     let dir = tool_dir();
     let exe = dir.join("ffmpeg.exe");
     if exe.is_file() {
@@ -269,10 +313,14 @@ fn ensure_ffmpeg(sh: &Shared) -> Result<PathBuf, String> {
         return Ok(exe);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir tools: {}", e))?;
-    set_state(sh, "downloading ffmpeg (~115 MB, once)...");
+    if let Some(sh) = sh {
+        set_state(sh, "downloading ffmpeg (~115 MB, once)...");
+    }
     let zip = dir.join("ffmpeg.zip");
     crate::http::download_file(FFMPEG_ZIP_URL, &zip)?;
-    set_state(sh, "extracting ffmpeg...");
+    if let Some(sh) = sh {
+        set_state(sh, "extracting ffmpeg...");
+    }
     let extract = dir.join("ffmpeg_extract");
     let _ = std::fs::remove_dir_all(&extract);
     std::fs::create_dir_all(&extract).map_err(|e| format!("mkdir extract: {}", e))?;
@@ -356,11 +404,14 @@ pub fn start(
     h: u32,
     speaker_id: Option<u32>,
 ) -> Result<String, String> {
-    start_with_audio(cid, url, display_id, w, h, speaker_id, "speaker")
+    start_with_audio(cid, url, display_id, w, h, speaker_id, "speaker", -1)
 }
 
-/// audio_mode: "pc" (real PCM via Windows waveOut on the host PC),
-/// "speaker" (approximate notes through the in-game Speaker), "both", "none".
+/// audio_mode: "pc" (real audio via Windows waveOut on this PC),
+/// "speaker" (approximate notes through the in-game Speaker),
+/// "net" (host: real audio locally + stream to clients over Steam P2P),
+/// "both" (pc + speaker), "none".
+/// audio_delay_ms: client audio playback delay in ms (-1 = automatic).
 pub fn start_with_audio(
     cid: u32,
     url: String,
@@ -369,6 +420,7 @@ pub fn start_with_audio(
     h: u32,
     speaker_id: Option<u32>,
     audio_mode: &str,
+    audio_delay_ms: i64,
 ) -> Result<String, String> {
     if w == 0 || h == 0 || w > 1024 || h > 1024 {
         return Err("bad display size".into());
@@ -376,14 +428,16 @@ pub fn start_with_audio(
     stop(cid);
     let has_speaker = speaker_id.is_some();
     let audio_mode = match audio_mode {
-        "pc" | "speaker" | "both" | "none" => audio_mode.to_string(),
+        "pc" | "speaker" | "both" | "none" | "net" => audio_mode.to_string(),
         _ => "pc".to_string(),
     };
+    let is_net = audio_mode == "net";
+    let delay_ms = Arc::new(AtomicI64::new(audio_delay_ms));
     let shared = Arc::new(Shared {
         state: Mutex::new("starting".into()),
         latest: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
-        stop: AtomicBool::new(false),
+        stop: Arc::new(AtomicBool::new(false)),
         seq: AtomicU64::new(0),
     });
     let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
@@ -400,6 +454,8 @@ pub fn start_with_audio(
                 shared: shared.clone(),
                 last_seq: 0,
                 children: children.clone(),
+                net: is_net,
+                delay_ms,
             },
         );
     }
@@ -446,6 +502,31 @@ pub fn status(cid: u32) -> String {
             Err(p) => p.into_inner().clone(),
         },
         None => "idle".into(),
+    }
+}
+
+/// Info about an active network-audio session for `cid`:
+/// Some((display_id, manual delay ms or -1 for auto)).
+pub fn net_info(cid: u32) -> Option<(u32, i64)> {
+    let map = match sessions().lock() {
+        Ok(m) => m,
+        Err(p) => p.into_inner(),
+    };
+    let s = map.get(&cid)?;
+    if !s.net || s.shared.stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some((s.display_id, s.delay_ms.load(Ordering::Relaxed)))
+}
+
+/// Updates the manual client audio delay (ms, -1 = auto) of a session.
+pub fn set_delay(cid: u32, ms: i64) {
+    let map = match sessions().lock() {
+        Ok(m) => m,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(s) = map.get(&cid) {
+        s.delay_ms.store(ms.clamp(-1, 5000), Ordering::Relaxed);
     }
 }
 
@@ -608,9 +689,14 @@ fn worker(
         return Ok(());
     }
     set_state(sh, "buffering...");
-    if audio_mode == "pc" || audio_mode == "both" {
+    if audio_mode == "pc" || audio_mode == "both" || audio_mode == "net" {
         if let Err(e) = spawn_pc_audio(&ffmpeg, &inputs, sh, children) {
             crate::hlog(&format!("media cid={} pc audio start failed: {}", cid, e));
+        }
+    }
+    if audio_mode == "net" {
+        if let Err(e) = spawn_net_audio(cid, &ffmpeg, &inputs, sh, children) {
+            crate::hlog(&format!("media cid={} net audio start failed: {}", cid, e));
         }
     }
     if (audio_mode == "speaker" || audio_mode == "both") && has_speaker {
@@ -777,7 +863,185 @@ mod wave {
     pub const WHDR_DONE: u32 = 0x1;
 }
 
-/// Real audio playback on the host PC's default sound device (WinMM waveOut).
+/// Applies a linear gain to PCM s16le stereo bytes in place.
+fn apply_gain(buf: &mut [u8], g: f32) {
+    for c in buf.chunks_exact_mut(2) {
+        let s = i16::from_le_bytes([c[0], c[1]]) as f32 * g;
+        let s = s.clamp(-32768.0, 32767.0) as i16;
+        let b = s.to_le_bytes();
+        c[0] = b[0];
+        c[1] = b[1];
+    }
+}
+
+/// Plays decoded 48 kHz stereo s16le PCM from `pcm` through WinMM waveOut on
+/// the default sound device. `delay_ms` holds that many milliseconds of
+/// decoded audio back before submitting it (shifts playback later); it can be
+/// changed live, the hold-back buffer grows/shrinks accordingly. The current
+/// `AUDIO_GAIN` (distance attenuation) is applied per submitted chunk.
+fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms: Arc<AtomicU32>) {
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use std::sync::Condvar;
+            struct Ring {
+                q: VecDeque<u8>,
+                done: bool,
+            }
+            let ring = Arc::new((
+                Mutex::new(Ring {
+                    q: VecDeque::new(),
+                    done: false,
+                }),
+                Condvar::new(),
+            ));
+            let ring_r = ring.clone();
+            let stop_r = stop.clone();
+            let reader = std::thread::spawn(move || {
+                let mut pcm = pcm;
+                let mut tmp = [0u8; 8192];
+                loop {
+                    if stop_r.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match pcm.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let (m, cv) = &*ring_r;
+                            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                            g.q.extend(tmp[..n].iter().copied());
+                            cv.notify_one();
+                        }
+                    }
+                }
+                let (m, cv) = &*ring_r;
+                {
+                    let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                    g.done = true;
+                }
+                cv.notify_one();
+            });
+            unsafe {
+                use wave::*;
+                let fmt = WaveFormatEx {
+                    w_format_tag: 1,
+                    n_channels: 2,
+                    n_samples_per_sec: 48000,
+                    n_avg_bytes_per_sec: 192000,
+                    n_block_align: 4,
+                    w_bits_per_sample: 16,
+                    cb_size: 0,
+                };
+                let mut hwo: *mut std::ffi::c_void = std::ptr::null_mut();
+                let rc = waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, 0);
+                if rc != 0 || hwo.is_null() {
+                    crate::hlog(&format!("media audio: waveOutOpen failed ({})", rc));
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                const CHUNK: usize = 9600; // 50 ms of 48 kHz stereo s16
+                const BYTES_PER_MS: usize = 192;
+                struct Slot {
+                    _data: Vec<u8>,
+                    hdr: Box<WaveHdr>,
+                }
+                let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+                let mut queue: VecDeque<Slot> = VecDeque::new();
+                let mut first_submit = true;
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Reap finished slots.
+                    while let Some(front) = queue.front() {
+                        if front.hdr.dw_flags & WHDR_DONE != 0 {
+                            let mut slot = queue.pop_front().unwrap();
+                            waveOutUnprepareHeader(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
+                        } else {
+                            break;
+                        }
+                    }
+                    // Submit as many chunks as the queue and the delay hold allow.
+                    loop {
+                        if queue.len() >= 6 {
+                            break;
+                        }
+                        let delay_bytes =
+                            (delay_ms.load(Ordering::Relaxed) as usize) * BYTES_PER_MS;
+                        let mut chunk: Vec<u8> = Vec::new();
+                        {
+                            let (m, _cv) = &*ring;
+                            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.done {
+                                if !g.q.is_empty() {
+                                    let take = g.q.len().min(CHUNK);
+                                    chunk.extend(g.q.drain(..take));
+                                    if chunk.len() < CHUNK {
+                                        chunk.resize(CHUNK, 0);
+                                    }
+                                }
+                            } else if g.q.len() >= delay_bytes + CHUNK {
+                                chunk.extend(g.q.drain(..CHUNK));
+                            }
+                        }
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let g = gain();
+                        if (g - 1.0).abs() > 0.001 {
+                            apply_gain(&mut chunk, g);
+                        }
+                        if first_submit {
+                            first_submit = false;
+                            crate::hlog(&format!(
+                                "media audio: waveOut playback started (delay={}ms gain={:.2})",
+                                delay_ms.load(Ordering::Relaxed),
+                                g
+                            ));
+                        }
+                        let mut slot = Slot {
+                            _data: chunk,
+                            hdr: Box::new(std::mem::zeroed()),
+                        };
+                        slot.hdr.lp_data = slot._data.as_ptr() as *mut u8;
+                        slot.hdr.dw_buffer_length = slot._data.len() as u32;
+                        waveOutPrepareHeader(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
+                        waveOutWrite(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
+                        queue.push_back(slot);
+                    }
+                    let finished = {
+                        let (m, _cv) = &*ring;
+                        let g = m.lock().unwrap_or_else(|p| p.into_inner());
+                        g.done && g.q.is_empty()
+                    };
+                    if finished && queue.is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Let already queued buffers finish (up to ~600 ms).
+                let mut waited = 0u32;
+                while waited < 600 && queue.iter().any(|s| s.hdr.dw_flags & WHDR_DONE == 0) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    waited += 10;
+                }
+                waveOutReset(hwo);
+                while let Some(mut slot) = queue.pop_front() {
+                    waveOutUnprepareHeader(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
+                }
+                waveOutClose(hwo);
+                crate::hlog("media audio: waveOut playback finished");
+                let _ = reader.join();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&pcm, &stop, &delay_ms);
+        }
+    });
+}
+
+/// Real audio playback on this PC's default sound device (WinMM waveOut).
 /// ffmpeg decodes the audio stream to 48 kHz stereo s16le; chunks are queued
 /// into waveOut (bounded queue) so sound stays in sync with the video.
 fn spawn_pc_audio(
@@ -811,98 +1075,418 @@ fn spawn_pc_audio(
     let mut child = acmd
         .spawn()
         .map_err(|e| format!("ffmpeg audio start: {}", e))?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "ffmpeg audio stdout".to_string())?;
     if !register_child(sh, children, child) {
         return Ok(());
     }
+    spawn_waveout(stdout, sh.stop.clone(), Arc::new(AtomicU32::new(0)));
+    Ok(())
+}
+
+/// Host-side network audio source: encodes the audio stream to Opus 128 kbps
+/// (Ogg pages flushed every ~20 ms) and queues the pages for the game DLL,
+/// which fans them out to clients over Steam P2P.
+fn spawn_net_audio(
+    cid: u32,
+    ffmpeg: &Path,
+    inputs: &[String],
+    sh: &Arc<Shared>,
+    children: &Arc<Mutex<Vec<Child>>>,
+) -> Result<(), String> {
+    let audio_src = if inputs.len() >= 2 {
+        &inputs[1]
+    } else {
+        &inputs[0]
+    };
+    let mut acmd = Command::new(ffmpeg);
+    acmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+    add_input(&mut acmd, audio_src);
+    acmd.args([
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "128k",
+        "-frame_duration",
+        "20",
+        "-page_duration",
+        "20000",
+        "-f",
+        "ogg",
+        "pipe:1",
+    ]);
+    acmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    hide_window(&mut acmd);
+    let mut child = acmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg net audio start: {}", e))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg net audio stdout".to_string())?;
+    let stderr_handle = child.stderr.take().map(spawn_stderr_reader);
+    if !register_child(sh, children, child) {
+        return Ok(());
+    }
     let sh2 = sh.clone();
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        unsafe {
-            use wave::*;
-            let fmt = WaveFormatEx {
-                w_format_tag: 1,
-                n_channels: 2,
-                n_samples_per_sec: 48000,
-                n_avg_bytes_per_sec: 192000,
-                n_block_align: 4,
-                w_bits_per_sample: 16,
-                cb_size: 0,
-            };
-            let mut hwo: *mut std::ffi::c_void = std::ptr::null_mut();
-            let rc = waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, 0);
-            if rc != 0 || hwo.is_null() {
-                crate::hlog(&format!("media pc audio: waveOutOpen failed ({})", rc));
-                return;
+        let mut buf = [0u8; 4096];
+        let mut total: u64 = 0;
+        loop {
+            if sh2.stop.load(Ordering::SeqCst) {
+                break;
             }
-            const CHUNK: usize = 9600; // 50 ms of 48 kHz stereo s16
-            struct Slot {
-                _data: Vec<u8>,
-                hdr: Box<WaveHdr>,
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    net_tx_push(buf[..n].to_vec());
+                }
             }
-            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-            let mut queue: std::collections::VecDeque<Slot> = std::collections::VecDeque::new();
-            let mut buf = vec![0u8; CHUNK];
-            while !sh2.stop.load(Ordering::SeqCst) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                // Reap finished slots.
-                while let Some(front) = queue.front() {
-                    if front.hdr.dw_flags & WHDR_DONE != 0 {
-                        let mut slot = queue.pop_front().unwrap();
-                        waveOutUnprepareHeader(
-                            hwo,
-                            &mut *slot.hdr as *mut WaveHdr,
-                            hdr_size,
-                        );
-                    } else {
-                        break;
-                    }
-                }
-                // Backpressure: keep at most 6 buffers (~300 ms) queued.
-                while queue.len() >= 6 && !sh2.stop.load(Ordering::SeqCst) {
-                    if let Some(front) = queue.front() {
-                        if front.hdr.dw_flags & WHDR_DONE != 0 {
-                            let mut slot = queue.pop_front().unwrap();
-                            waveOutUnprepareHeader(
-                                hwo,
-                                &mut *slot.hdr as *mut WaveHdr,
-                                hdr_size,
-                            );
-                            continue;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                if sh2.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let data = std::mem::replace(&mut buf, vec![0u8; CHUNK]);
-                let mut slot = Slot {
-                    _data: data,
-                    hdr: Box::new(std::mem::zeroed()),
-                };
-                slot.hdr.lp_data = slot._data.as_ptr() as *mut u8;
-                slot.hdr.dw_buffer_length = slot._data.len() as u32;
-                waveOutPrepareHeader(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
-                waveOutWrite(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
-                queue.push_back(slot);
-            }
-            waveOutReset(hwo);
-            while let Some(mut slot) = queue.pop_front() {
-                waveOutUnprepareHeader(hwo, &mut *slot.hdr as *mut WaveHdr, hdr_size);
-            }
-            waveOutClose(hwo);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = &mut stdout;
+        let err_txt = stderr_handle
+            .and_then(|jh| jh.join().ok())
+            .unwrap_or_default();
+        if !sh2.stop.load(Ordering::SeqCst) {
+            let summary = summarize_ffmpeg_err(&err_txt, None);
+            if !summary.is_empty() || total == 0 {
+                crate::hlog(&format!(
+                    "media cid={} net audio ended: bytes={} {}",
+                    cid, total, summary
+                ));
+            }
         }
     });
+    Ok(())
+}
+
+fn start_ogg_decoder(
+    ff: &Path,
+    stop: &Arc<AtomicBool>,
+    delay_ms: &Arc<AtomicU32>,
+) -> Result<(Child, std::process::ChildStdin, std::thread::JoinHandle<String>), String> {
+    let mut dcmd = Command::new(ff);
+    dcmd.args([
+        "-hide_banner", "-loglevel", "error", "-f", "ogg", "-i", "pipe:0", "-f", "s16le", "-ac",
+        "2", "-ar", "48000", "pipe:1",
+    ]);
+    dcmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut dcmd);
+    let mut child = dcmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg decode start: {}", e))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg decode stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg decode stdout".to_string())?;
+    let et = child
+        .stderr
+        .take()
+        .map(spawn_stderr_reader)
+        .unwrap_or_else(|| std::thread::spawn(|| String::new()));
+    spawn_waveout(stdout, stop.clone(), delay_ms.clone());
+    Ok((child, stdin, et))
+}
+
+/// Starts the Ogg/Opus decoder once ffmpeg is resolved: feeds the captured
+/// header pages first and any buffered chunks (skipping the stream prefix
+/// already sent as header). Returns Ok(false) while ffmpeg is still being
+/// resolved.
+fn net_client_try_start(
+    ffm: &Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    stop: &Arc<AtomicBool>,
+    delay_ms: &Arc<AtomicU32>,
+    child: &mut Option<Child>,
+    stdin: &mut Option<std::process::ChildStdin>,
+    err_thread: &mut Option<std::thread::JoinHandle<String>>,
+    hdr: &[u8],
+    pending: &mut VecDeque<(u64, Vec<u8>)>,
+) -> Result<Option<usize>, String> {
+    if child.is_some() {
+        return Ok(Some(0));
+    }
+    let ready = {
+        let g = ffm.lock().unwrap_or_else(|p| p.into_inner());
+        g.clone()
+    };
+    match ready {
+        Some(Ok(ff)) => {
+            let (c, si, et) = start_ogg_decoder(&ff, stop, delay_ms)?;
+            *child = Some(c);
+            *stdin = Some(si);
+            *err_thread = Some(et);
+            let mut pre: Vec<u8> = Vec::new();
+            pre.extend_from_slice(hdr);
+            let hdr_len = hdr.len() as u64;
+            while let Some((off, chunk)) = pending.pop_front() {
+                if off + chunk.len() as u64 <= hdr_len {
+                    continue;
+                }
+                let skip = hdr_len.saturating_sub(off) as usize;
+                pre.extend_from_slice(&chunk[skip.min(chunk.len())..]);
+            }
+            let mut fed = 0usize;
+            if let Some(si) = stdin.as_mut() {
+                if !pre.is_empty() {
+                    if si.write_all(&pre).is_err() {
+                        return Err("decoder stdin write failed".to_string());
+                    }
+                    fed = pre.len();
+                }
+            }
+            Ok(Some(fed))
+        }
+        Some(Err(e)) => Err(format!("ffmpeg unavailable: {}", e)),
+        None => Ok(None),
+    }
+}
+
+/// Client side of network audio: a local scx-host accepts a connection from
+/// the game DLL carrying `audio_net_open` plus Opus/Ogg chunks received over
+/// Steam P2P. The chunks are decoded by ffmpeg and played via waveOut with a
+/// configurable hold-back delay for A/V sync.
+pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std::io::Result<()> {
+    let delay0 = open_msg
+        .get("delayMs")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(120);
+    let cid = open_msg.get("cid").and_then(|v| v.as_u64()).unwrap_or(0);
+    let delay_ms = Arc::new(AtomicU32::new(delay0.clamp(0, 2000) as u32));
+    set_gain(1.0);
+    crate::hlog(&format!(
+        "audio_net client open cid={} delayMs={}",
+        cid,
+        delay_ms.load(Ordering::Relaxed)
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    // Resolve (and if needed download) ffmpeg in the background so the
+    // connection keeps draining its socket meanwhile.
+    let ffm: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
+    {
+        let ffm = ffm.clone();
+        std::thread::spawn(move || {
+            let r = ensure_ffmpeg_impl(None);
+            let mut g = ffm.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(r);
+        });
+    }
+    let mut child: Option<Child> = None;
+    let mut stdin: Option<std::process::ChildStdin> = None;
+    let mut err_thread: Option<std::thread::JoinHandle<String>> = None;
+    // Ogg header pages (OpusHead + OpusTags) from the stream start: needed to
+    // initialise the decoder when it starts late (ffmpeg download/spawn) or
+    // when joining mid-stream.
+    let mut hdr: Vec<u8> = Vec::new();
+    let mut hdr_pages = 0u32;
+    let mut hdr_done = false;
+    let mut parse_buf: Vec<u8> = Vec::new();
+    let mut pending: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    const PENDING_MAX: usize = 512;
+    let mut stream_off: u64 = 0;
+    let mut total_in: u64 = 0;
+    let mut total_fed: u64 = 0;
+    let mut rx: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+
+    'outer: loop {
+        // Handle every complete frame already buffered.
+        while rx.len() >= 4 {
+            let n = u32::from_be_bytes([rx[0], rx[1], rx[2], rx[3]]) as usize;
+            if n == 0 || n > crate::protocol::MAX_FRAME {
+                break 'outer;
+            }
+            if rx.len() < 4 + n {
+                break;
+            }
+            let ft = rx[4];
+            let data: Vec<u8> = rx[5..4 + n].to_vec();
+            rx.drain(..4 + n);
+            match ft {
+                crate::protocol::FRAME_AUDIO_NET => {
+                    let chunk_off = stream_off;
+                    stream_off += data.len() as u64;
+                    total_in += data.len() as u64;
+                    if !hdr_done {
+                        parse_buf.extend_from_slice(&data);
+                        loop {
+                            let (action, total) = {
+                                let buf = &parse_buf;
+                                if buf.len() < 27 {
+                                    (0u8, 0usize)
+                                } else if &buf[0..4] != b"OggS" {
+                                    (2u8, 0usize)
+                                } else {
+                                    let nseg = buf[26] as usize;
+                                    if buf.len() < 27 + nseg {
+                                        (0u8, 0usize)
+                                    } else {
+                                        let mut plen = 0usize;
+                                        for b in &buf[27..27 + nseg] {
+                                            plen += *b as usize;
+                                        }
+                                        let total = 27 + nseg + plen;
+                                        if buf.len() < total {
+                                            (0u8, 0usize)
+                                        } else {
+                                            (1u8, total)
+                                        }
+                                    }
+                                }
+                            };
+                            if action == 0 {
+                                break;
+                            }
+                            if action == 2 {
+                                hdr_done = true;
+                                parse_buf.clear();
+                                break;
+                            }
+                            hdr.extend_from_slice(&parse_buf[..total]);
+                            parse_buf.drain(..total);
+                            hdr_pages += 1;
+                            if hdr_pages >= 2 {
+                                hdr_done = true;
+                                parse_buf.clear();
+                                break;
+                            }
+                        }
+                    }
+                    if child.is_none() {
+                        match net_client_try_start(
+                            &ffm,
+                            &stop,
+                            &delay_ms,
+                            &mut child,
+                            &mut stdin,
+                            &mut err_thread,
+                            &hdr,
+                            &mut pending,
+                        ) {
+                            Ok(Some(fed)) => total_fed += fed as u64,
+                            Ok(None) => {
+                                pending.push_back((chunk_off, data));
+                                while pending.len() > PENDING_MAX {
+                                    pending.pop_front();
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                crate::hlog(&format!("audio_net cid={} {}", cid, e));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if let Some(si) = stdin.as_mut() {
+                        if si.write_all(&data).is_err() {
+                            break 'outer;
+                        }
+                        total_fed += data.len() as u64;
+                    }
+                }
+                crate::protocol::FRAME_JSON => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&data) {
+                        match v.get("t").and_then(|x| x.as_str()) {
+                            Some("audio_delay") => {
+                                let ms = v
+                                    .get("ms")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or(0)
+                                    .clamp(0, 2000) as u32;
+                                delay_ms.store(ms, Ordering::Relaxed);
+                            }
+                            Some("audio_gain") => {
+                                let g = v.get("g").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                                set_gain(g);
+                            }
+                            Some("audio_net_close") => break 'outer,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(k) => rx.extend_from_slice(&tmp[..k]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // No new data: if ffmpeg became ready meanwhile, start the
+                // decoder so buffered audio starts playing.
+                if child.is_none() {
+                    match net_client_try_start(
+                        &ffm,
+                        &stop,
+                        &delay_ms,
+                        &mut child,
+                        &mut stdin,
+                        &mut err_thread,
+                        &hdr,
+                        &mut pending,
+                    ) {
+                        Ok(Some(fed)) => total_fed += fed as u64,
+                        Ok(None) => {}
+                        Err(e) => {
+                            crate::hlog(&format!("audio_net cid={} {}", cid, e));
+                            break;
+                        }
+                    }
+                }
+                if rx.len() > 8 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(stdin);
+    if let Some(mut ch) = child.take() {
+        let mut waited = 0u32;
+        loop {
+            match ch.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if waited < 1000 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    waited += 20;
+                }
+                _ => {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                    break;
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    if let Some(et) = err_thread {
+        let txt = et.join().unwrap_or_default();
+        let summary = summarize_ffmpeg_err(&txt, None);
+        if !summary.is_empty() {
+            crate::hlog(&format!("audio_net cid={} decoder stderr: {}", cid, summary));
+        }
+    }
+    crate::hlog(&format!(
+        "audio_net client close cid={} in={} fed={}",
+        cid, total_in, total_fed
+    ));
     Ok(())
 }
 
@@ -1146,6 +1730,7 @@ mod tests {
             36,
             None,
             "pc",
+            -1,
         );
         assert!(r.is_ok(), "{:?}", r);
         let mut frames = 0u64;
@@ -1167,4 +1752,79 @@ mod tests {
         super::stop(cid);
     }
 
+    #[test]
+    #[ignore]
+    fn media_net_audio_probe() {
+        // Synthetic wav -> net mode -> Ogg/Opus chunks -> client audio
+        // connection (ffmpeg decoder + waveOut) over a loopback socket.
+        let dir = std::env::temp_dir().join("scx_net_audio_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let wav = dir.join("in.mp4");
+        let ff = super::tool_dir().join("ffmpeg.exe");
+        let st = std::process::Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=64x36:rate=30:duration=4", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&wav)
+            .status();
+        assert!(st.map(|s| s.success()).unwrap_or(false), "ffmpeg lavfi failed");
+        let cid = 4245;
+        let r = super::start_with_audio(
+            cid,
+            wav.to_string_lossy().to_string(),
+            1,
+            64,
+            36,
+            None,
+            "net",
+            -1,
+        );
+        assert!(r.is_ok(), "{:?}", r);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            got.append(&mut super::take_net_tx());
+            if got.iter().map(|c| c.len()).sum::<usize>() > 30000 {
+                break;
+            }
+            if super::status(cid).starts_with("error:") {
+                panic!("media error: {}", super::status(cid));
+            }
+        }
+        assert!(
+            !got.is_empty(),
+            "no net audio chunks (state={})",
+            super::status(cid)
+        );
+        assert_eq!(&got[0][..4], b"OggS", "first chunk is not Ogg");
+        let info = super::net_info(cid);
+        assert!(info.is_some(), "net_info must be active");
+        super::set_delay(cid, 250);
+        assert_eq!(super::net_info(cid).unwrap().1, 250);
+        super::stop(cid);
+        assert!(super::net_info(cid).is_none(), "net_info must stop");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let total_bytes: usize = got.iter().map(|c| c.len()).sum();
+        let chunk_count = got.len();
+        let writer = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let open = serde_json::json!({"t":"audio_net_open","cid":1,"delayMs":50});
+            crate::protocol::write_json(&mut s, &open).unwrap();
+            for c in &got {
+                crate::protocol::write_frame(&mut s, crate::protocol::FRAME_AUDIO_NET, c).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        });
+        let (mut stream, _) = l.accept().unwrap();
+        let (ft, payload) = crate::protocol::read_frame(&mut stream).unwrap();
+        assert_eq!(ft, crate::protocol::FRAME_JSON);
+        let msg: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        super::net_client_conn(stream, &msg).unwrap();
+        writer.join().unwrap();
+        println!("net audio chunks={} bytes={}", chunk_count, total_bytes);
+    }
 }
