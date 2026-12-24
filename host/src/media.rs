@@ -351,7 +351,6 @@ fn worker(
     sh: &Arc<Shared>,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
-    let _ = cid;
     let ffmpeg = ensure_ffmpeg(sh)?;
     if sh.stop.load(Ordering::SeqCst) {
         return Ok(());
@@ -443,6 +442,7 @@ fn worker(
         if urls.is_empty() {
             return Err("yt-dlp returned no stream URLs".into());
         }
+        crate::hlog(&format!("media cid={} resolved {} url(s)", cid, urls.len()));
         inputs = urls;
     } else {
         inputs = vec![url.to_string()];
@@ -478,11 +478,35 @@ fn worker(
         "pipe:1",
     ]);
     vcmd.stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(Stdio::null());
     hide_window(&mut vcmd);
     let mut child = vcmd.spawn().map_err(|e| format!("ffmpeg start: {}", e))?;
     let mut stdout = child.stdout.take().ok_or_else(|| "ffmpeg stdout".to_string())?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_out = stderr_buf.clone();
+    if let Some(mut errp) = stderr_pipe {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut b = [0u8; 2048];
+            loop {
+                match errp.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut g) = stderr_out.lock() {
+                            let txt = String::from_utf8_lossy(&b[..n]);
+                            g.push_str(&txt);
+                            if g.len() > 4096 {
+                                let cut = g.len() - 4096;
+                                let _ = g.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     let frame_size = (w as usize) * (h as usize) * 3;
     let mut buf = vec![0u8; frame_size];
     let mut first = true;
@@ -517,7 +541,17 @@ fn worker(
     if sh.stop.load(Ordering::SeqCst) {
         set_state(sh, "stopped");
     } else if first {
-        set_state(sh, "error: no video frames decoded");
+        std::thread::sleep(Duration::from_millis(150));
+        let err_txt = match stderr_buf.lock() {
+            Ok(g) => g.trim().lines().last().unwrap_or("").to_string(),
+            Err(_) => String::new(),
+        };
+        let msg = if err_txt.is_empty() {
+            "error: no video frames decoded".to_string()
+        } else {
+            format!("error: ffmpeg: {}", err_txt)
+        };
+        set_state(sh, msg);
     } else {
         set_state(sh, "ended");
     }
@@ -671,4 +705,36 @@ mod tests {
         assert!(frames > 5, "no video frames decoded (frames={})", frames);
         super::stop(cid);
     }
+    #[test]
+    #[ignore]
+    fn media_probe_1l() {
+        let cid = 4243;
+        let r = super::start(
+            cid,
+            "https://www.youtube.com/watch?v=1L-ICCKCKe4".to_string(),
+            1,
+            512,
+            512,
+            Some(7),
+        );
+        assert!(r.is_ok(), "{:?}", r);
+        let mut frames = 0u64;
+        let mut last = String::new();
+        for i in 0..600 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let p = super::poll(cid);
+            if p.frame.is_some() { frames += 1; }
+            if i % 10 == 0 {
+                let st = super::status(cid);
+                if st != last { println!("[{:?}] state: {}", i, st); last = st.clone(); }
+                if st.starts_with("error:") { panic!("media error: {}", st); }
+                if st == "ended" || st == "stopped" { break; }
+            }
+            if frames > 20 { break; }
+        }
+        println!("frames={}", frames);
+        assert!(frames > 5, "no frames");
+        super::stop(cid);
+    }
+
 }

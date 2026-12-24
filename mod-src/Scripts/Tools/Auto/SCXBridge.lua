@@ -123,6 +123,11 @@ local function to_wire(v, seen, hkey)
         return { ["$v"] = { v.x, v.y, v.z } }
     elseif tv == "Quat" or tv == "quat" then
         return { ["$q"] = { v.x, v.y, v.z, v.w } }
+    elseif tv == "Uuid" or tv == "uuid" then
+        local ok, s = pcall(tostring, v)
+        local m = (ok and type(s) == "string") and s:match(
+            "(%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x)") or nil
+        return { ["$u"] = m or "00000000-0000-0000-0000-000000000000" }
     end
     return tostring(v)
 end
@@ -149,6 +154,11 @@ local function from_wire(v)
     if type(q) == "table" then
         local ok, quat = pcall(sm.quat.new, q[1], q[2], q[3], q[4])
         if ok then return quat end
+    end
+    local u = v["$u"]
+    if type(u) == "string" then
+        local ok, uu = pcall(sm.uuid.new, u)
+        if ok then return uu end
     end
     local out = {}
     for k, val in pairs(v) do

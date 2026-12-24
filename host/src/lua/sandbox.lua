@@ -210,6 +210,57 @@ function Vec3MT:lerp(o, t)
 end
 function Vec3MT:__tostring() return _string_format("Vec3(%s, %s, %s)", self.x, self.y, self.z) end
 
+-- ---------------------------------------------------------------- Uuid
+local UuidMT = {}
+UuidMT.__index = UuidMT
+local function new_uuid(v)
+    if _type(v) == "table" and v.__sc_type == "Uuid" then return v end
+    local s = v
+    if s == nil then
+        -- random v4-ish uuid
+        local function hex(n)
+            local out = {}
+            for i = 1, n do out[i] = _string_format("%x", _math.random(0, 15)) end
+            return _table.concat(out)
+        end
+        s = hex(8) .. "-" .. hex(4) .. "-4" .. hex(3) .. "-a" .. hex(3) .. "-" .. hex(12)
+    else
+        s = _tostring(s)
+    end
+    return _setmetatable({ __sc_type = "Uuid", value = s }, UuidMT)
+end
+function UuidMT:isNil()
+    return self.value == "00000000-0000-0000-0000-000000000000" or self.value == ""
+end
+function UuidMT:__tostring() return self.value end
+function UuidMT:__eq(o)
+    return _type(o) == "table" and o.__sc_type == "Uuid" and self.value == o.value
+end
+local function make_uuid_table()
+    return {
+        new = function(v) return new_uuid(v) end,
+        getNil = function() return new_uuid("00000000-0000-0000-0000-000000000000") end,
+        zero = function() return new_uuid("00000000-0000-0000-0000-000000000000") end,
+        generateRandom = function() return new_uuid(nil) end,
+        generateNamed = function(ns, name)
+            -- deterministic pseudo-uuid from namespace + name
+            local base = _tostring(ns) .. ":" .. _tostring(name)
+            local h = 0
+            for i = 1, #base do h = (h * 31 + _string_byte(base, i)) % 4294967296 end
+            local function part(n, x)
+                local out = {}
+                for i = 1, n do
+                    out[n - i + 1] = _string_format("%x", x % 16)
+                    x = _math.floor(x / 16)
+                end
+                return _table.concat(out)
+            end
+            local a, b = h, (h * 2654435761) % 4294967296
+            return new_uuid(part(8, a) .. "-" .. part(4, a) .. "-4" .. part(3, b) .. "-a" .. part(3, a) .. "-" .. part(8, b) .. part(4, b))
+        end,
+    }
+end
+
 -- ---------------------------------------------------------------- sm.noise
 local function _nhash(ix, iy, iz, seed)
     local n = _math.sin(ix * 127.1 + iy * 311.7 + iz * 74.7 + seed * 0.137) * 43758.5453
@@ -294,6 +345,8 @@ local function to_wire(v, seen)
             return { ["$v"] = { v.x, v.y, v.z } }
         elseif v.__sc_type == "Quat" then
             return { ["$q"] = { v.x, v.y, v.z, v.w } }
+        elseif v.__sc_type == "Uuid" then
+            return { ["$u"] = v.value }
         end
         if seen and seen[v] then _error("Cannot serialize cyclic table") end
         seen = seen or {}
@@ -321,6 +374,9 @@ local function from_wire(v, env_ref)
     if v["$q"] then
         local q = v["$q"]
         return { __sc_type = "Quat", x = q[1], y = q[2], z = q[3], w = q[4] }
+    end
+    if v["$u"] then
+        return new_uuid(v["$u"])
     end
     if v["$h"] then
         return make_handle_proxy(v["$h"])
@@ -1293,6 +1349,7 @@ local function load_sc_modules()
             zero = function() return new_vec3(0, 0, 0) end,
             one = function() return new_vec3(1, 1, 1) end,
         },
+        uuid = make_uuid_table(),
         vec2 = {
             new = function(x, y) return { x = x or 0, y = y or 0 } end,
         },
@@ -2154,6 +2211,7 @@ env.sm = {
         octaveNoise3d = sm_octave_noise3d,
     },
     color = { new = function(r, g, b, a) return new_color(r, g, b, a) end },
+    uuid = make_uuid_table(),
     vec3 = {
         new = function(x, y, z) return new_vec3(x, y, z) end,
         zero = function() return new_vec3(0, 0, 0) end,
