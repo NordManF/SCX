@@ -8,7 +8,7 @@
 -- audio is approximated through the Speaker component.
 --
 -- Module API (returned table):
---   Player.play(source[, opts])   opts = { display=, speaker=, audio="pc"|"speaker"|"both"|"none", onEnd=fn(status) }
+--   Player.play(source[, opts])   opts = { display=, speaker=, audio="speaker"|"pc"|"both"|"none", onEnd=fn(status) }
 --   Player.stop()
 --   Player.status()               host status string
 --   Player.isPlaying()            status == "playing"

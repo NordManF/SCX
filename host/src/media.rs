@@ -35,7 +35,7 @@ struct Frame {
 struct Shared {
     state: Mutex<String>,
     latest: Mutex<Option<Frame>>,
-    notes: Mutex<Vec<f64>>,
+    notes: Mutex<Vec<(f64, u32, u32)>>,
     stop: AtomicBool,
     seq: AtomicU64,
 }
@@ -476,8 +476,8 @@ pub fn poll(cid: u32) -> Pumped {
     let speaker = s.speaker_id;
     let mut notes = Vec::new();
     if let Some(sp) = speaker {
-        for pitch in notes_raw {
-            notes.push((sp, pitch, 4u32, 6u32));
+        for (pitch, note, dur) in notes_raw {
+            notes.push((sp, pitch, note, dur));
         }
     }
     Pumped {
@@ -941,6 +941,7 @@ fn spawn_audio(
     let sh2 = sh.clone();
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 800 * 2]; // 0.1 s at 8 kHz mono i16
+        let mut prev_rms = 0.0f32;
         while !sh2.stop.load(Ordering::SeqCst) {
             if stdout.read_exact(&mut buf).is_err() {
                 break;
@@ -950,15 +951,33 @@ fn spawn_audio(
                 samples.push(i16::from_le_bytes([c[0], c[1]]) as f32);
             }
             let rms = (samples.iter().map(|v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
-            if rms > 300.0 {
+            if rms > 220.0 {
                 let freq = estimate_freq(&samples, 8000.0).unwrap_or(440.0);
+                // Map 110 Hz .. 3520 Hz logarithmically onto the 0..1 pitch
+                // parameter of the mod's instruments.
                 let pitch = ((freq / 110.0).log2() / 5.0).clamp(0.0, 1.0) as f64;
-                if let Ok(mut q) = sh2.notes.lock() {
-                    if q.len() < 8 {
-                        q.push(pitch);
-                    }
+                // Pick an instrument by register: retrobass for lows, piano
+                // for mids, lead for highs.
+                let inst = if freq < 130.0 {
+                    5u32
+                } else if freq < 420.0 {
+                    4u32
+                } else {
+                    2u32
+                };
+                let mut q = match sh2.notes.lock() {
+                    Ok(q) => q,
+                    Err(p) => p.into_inner(),
+                };
+                if q.len() < 12 {
+                    q.push((pitch, inst, 6u32));
+                }
+                // Percussive accent on strong energy jumps (rhythm).
+                if prev_rms > 0.0 && rms > prev_rms * 1.7 && rms > 500.0 && q.len() < 12 {
+                    q.push((0.5, 1u32, 4u32));
                 }
             }
+            prev_rms = rms;
         }
     });
     Ok(())

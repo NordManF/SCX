@@ -103,11 +103,13 @@ localId мода, старые миры, существующие скрипты
     `sc.player.stop()` / `sc.player.status()` — встроенный медиаплеер: видео
     декодируется в хосте (`yt-dlp` + `ffmpeg`, первый запуск сам скачивает их
     в `%LOCALAPPDATA%\SCX\bin`) и выводится прямо на дисплей в его нативном
-    разрешении с 30 fps (letterbox). **Звук — реальный, через звуковую карту
-    ПК**, где работает `scx-host` (ffmpeg → WinMM `waveOut`, 48 кГц стерео,
-    в синхроне с видео); `opts.audio`: `"pc"` (по умолчанию), `"speaker"`
-    (старые приближённые ноты через `Speaker`, `AUDIO0..9`), `"both"`,
-    `"none"`. В мультиплеере реальный звук слышит только игрок за ПК хоста.
+    разрешении с 30 fps (letterbox). **Звук — через игровой `Speaker`**
+    (позиционный 3D-эффект от колонки, слышно всем в мире): аудио-поток
+    анализируется (тон, громкость, ритм) и синтезируется нотами нескольких
+    инструментов `AUDIO0..9`. Опционально `opts.audio`: `"speaker"`
+    (по умолчанию), `"pc"` (реальный звук через звуковую карту ПК-хоста, WinMM
+    `waveOut`), `"both"`, `"none"`. В мультиплеере режим `"pc"` слышит только
+    игрок за ПК хоста.
 - **YouTube-библиотека** [`samples/yt.lua`](samples/yt.lua) для будущего
   браузера SC-OS: `yt.search(query, cb)` (парсинг `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
@@ -313,11 +315,13 @@ files are restored from the backup, SCX files are removed).
     `sc.player.stop()` / `sc.player.status()` — built-in media player: video is
     decoded on the host (`yt-dlp` + `ffmpeg`, downloaded automatically on first
     use into `%LOCALAPPDATA%\SCX\bin`) and written to the display at its
-    native resolution at 30 fps (letterboxed). **Audio is real, played through
-    the sound card of the PC running `scx-host`** (ffmpeg → WinMM `waveOut`,
-    48 kHz stereo, in sync with video); `opts.audio`: `"pc"` (default),
-    `"speaker"` (old approximated notes via the in-game `Speaker`, `AUDIO0..9`),
-    `"both"`, `"none"`. In multiplayer only the host PC hears the real sound.
+    native resolution at 30 fps (letterboxed). **Audio goes through the in-game
+    `Speaker`** (positional 3D effect from the speaker, heard by everyone in the
+    world): the audio stream is analysed (pitch, loudness, rhythm) and
+    synthesized as notes on several `AUDIO0..9` instruments. Optional
+    `opts.audio`: `"speaker"` (default), `"pc"` (real sound via the sound card
+    of the PC running `scx-host`, WinMM `waveOut`), `"both"`, `"none"`. In
+    multiplayer the `"pc"` mode is heard only by the host player.
 - **YouTube library** [`samples/yt.lua`](samples/yt.lua) for the upcoming SC-OS
   browser: `yt.search(query, cb)` (parses `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,

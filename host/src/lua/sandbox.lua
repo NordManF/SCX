@@ -2181,7 +2181,7 @@ local function build_sc(e)
             end
             if not HOST.player_start then _error("sc.player unavailable", 2) end
             local audio = opts.audio
-            if audio == nil then audio = "pc" end
+            if audio == nil then audio = "speaker" end
             if audio ~= "pc" and audio ~= "speaker" and audio ~= "both" and audio ~= "none" then
                 _error("sc.player.play: opts.audio must be 'pc', 'speaker', 'both' or 'none'", 2)
             end
