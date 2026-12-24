@@ -21,16 +21,22 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Opens `url` in the user's default browser. Only http(s) URLs are allowed.
-pub fn open_url(url: &str) -> Result<bool, String> {
-    let lower = url.trim().to_ascii_lowercase();
+fn validate_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("only http:// and https:// URLs can be opened".into());
     }
-    if url.len() > 4096 || url.contains('\0') {
+    if trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control()) {
         return Err("bad URL".into());
     }
+    Ok(trimmed)
+}
+
+pub fn open_url(url: &str) -> Result<bool, String> {
+    let trimmed = validate_url(url)?;
     let verb = wide("open");
-    let file = wide(url.trim());
+    let file = wide(trimmed);
     unsafe {
         let h = ShellExecuteW(
             ptr::null_mut(),
@@ -46,5 +52,23 @@ pub fn open_url(url: &str) -> Result<bool, String> {
         } else {
             Err(format!("ShellExecuteW failed ({})", code))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_url;
+
+    #[test]
+    fn validate_url_checks_scheme_and_controls() {
+        assert_eq!(validate_url("  https://example.com/a  ").unwrap(), "https://example.com/a");
+        assert!(validate_url("http://example.com").is_ok());
+        assert!(validate_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_url("javascript:alert(1)").is_err());
+        assert!(validate_url("https://example.com/\0bad").is_err());
+        assert!(validate_url("https://example.com/\r\nbad").is_err());
+        assert!(validate_url("https://example.com/\nbad").is_err());
+        let long = format!("https://example.com/{}", "a".repeat(4100));
+        assert!(validate_url(&long).is_err());
     }
 }

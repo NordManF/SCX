@@ -99,21 +99,26 @@ localId мода, старые миры, существующие скрипты
     в Rust-хосте и блит с масштабированием (тело `sc.http.get` бинарно-безопасно);
   - `sc.openUrl(url)` — открыть http(s)-ссылку в системном браузере на ПК,
     где запущен `scx-host` (ShellExecuteW);
-  - `sc.player.play(urlOrId[, {display=..., speaker=...}])` / `sc.player.stop()` /
-    `sc.player.status()` — встроенный медиаплеер: видео декодируется в хосте
-    (`yt-dlp` + `ffmpeg`, первый запуск сам скачивает их в
-    `%LOCALAPPDATA%\SCX\bin`) и выводится прямо на дисплей в его нативном
-    разрешении с 30 fps (letterbox), звук приближённо синтезируется нотами
-    через `Speaker` (`SC_PRIVATE_fastPlaySound`, инструменты `AUDIO0..9`).
+  - `sc.player.play(urlOrId[, {display=..., speaker=..., audio=...}])` /
+    `sc.player.stop()` / `sc.player.status()` — встроенный медиаплеер: видео
+    декодируется в хосте (`yt-dlp` + `ffmpeg`, первый запуск сам скачивает их
+    в `%LOCALAPPDATA%\SCX\bin`) и выводится прямо на дисплей в его нативном
+    разрешении с 30 fps (letterbox). **Звук — реальный, через звуковую карту
+    ПК**, где работает `scx-host` (ffmpeg → WinMM `waveOut`, 48 кГц стерео,
+    в синхроне с видео); `opts.audio`: `"pc"` (по умолчанию), `"speaker"`
+    (старые приближённые ноты через `Speaker`, `AUDIO0..9`), `"both"`,
+    `"none"`. В мультиплеере реальный звук слышит только игрок за ПК хоста.
 - **YouTube-библиотека** [`samples/yt.lua`](samples/yt.lua) для будущего
   браузера SC-OS: `yt.search(query, cb)` (парсинг `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG-обложка), `yt.extractId(url)`,
-  `yt.drawCard(...)`, `yt.watch(id)` — воспроизведение ВНУТРИ дисплея через
-  `sc.player` (e/Enter в демо; q — стоп), `yt.play(id)` — открыть в системном
+  `yt.drawCard(...)`, `yt.watch(id, opts)` — воспроизведение ВНУТРИ дисплея
+  через `sc.player` (e/Enter в демо; q — стоп; `opts.audio` = `"pc"`,
+  `"speaker"`, `"both"`, `"none"`), `yt.play(id)` — открыть в системном
   браузере через `sc.openUrl`. Демо-страница:
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` поиск, `w/s` выбор,
-  `e`/Enter — встроенный плеер, `b` — браузер, `r` — обновить.
+  `e`/Enter — встроенный плеер, `b` — браузер, `r` — обновить. Плеер
+  останавливается при выключении питания/сбросе/закрытии компьютера.
 
 - **Отдельные библиотеки для SC-OS** (независимы, можно включать по одной):
   - [`samples/https.lua`](samples/https.lua) — общий асинхронный HTTP(S)-клиент
@@ -304,21 +309,26 @@ files are restored from the backup, SCX files are removed).
     Rust host with scaled blit (`sc.http.get` bodies are binary-safe);
   - `sc.openUrl(url)` — open an http(s) URL in the system default browser on the
     PC running `scx-host` (ShellExecuteW);
-  - `sc.player.play(urlOrId[, {display=..., speaker=...}])` / `sc.player.stop()` /
-    `sc.player.status()` — built-in media player: video is decoded on the host
-    (`yt-dlp` + `ffmpeg`, downloaded automatically on first use into
-    `%LOCALAPPDATA%\SCX\bin`) and written to the display at its native
-    resolution at 30 fps (letterboxed); audio is approximated as notes through
-    the `Speaker` component (`SC_PRIVATE_fastPlaySound`, `AUDIO0..9`).
+  - `sc.player.play(urlOrId[, {display=..., speaker=..., audio=...}])` /
+    `sc.player.stop()` / `sc.player.status()` — built-in media player: video is
+    decoded on the host (`yt-dlp` + `ffmpeg`, downloaded automatically on first
+    use into `%LOCALAPPDATA%\SCX\bin`) and written to the display at its
+    native resolution at 30 fps (letterboxed). **Audio is real, played through
+    the sound card of the PC running `scx-host`** (ffmpeg → WinMM `waveOut`,
+    48 kHz stereo, in sync with video); `opts.audio`: `"pc"` (default),
+    `"speaker"` (old approximated notes via the in-game `Speaker`, `AUDIO0..9`),
+    `"both"`, `"none"`. In multiplayer only the host PC hears the real sound.
 - **YouTube library** [`samples/yt.lua`](samples/yt.lua) for the upcoming SC-OS
   browser: `yt.search(query, cb)` (parses `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG cover), `yt.extractId(url)`,
-  `yt.drawCard(...)`, `yt.watch(id)` — plays inside the display via
-  `sc.player` (`e`/Enter in the demo, `q` stops), `yt.play(id)` — opens in the
-  system browser via `sc.openUrl`. Demo page:
+  `yt.drawCard(...)`, `yt.watch(id, opts)` — plays inside the display via
+  `sc.player` (`e`/Enter in the demo, `q` stops; `opts.audio` = `"pc"`,
+  `"speaker"`, `"both"`, `"none"`), `yt.play(id)` — opens in the system browser
+  via `sc.openUrl`. Demo page:
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` search, `w/s` select,
-  `e`/Enter — built-in player, `b` — browser, `r` — reload.
+  `e`/Enter — built-in player, `b` — browser, `r` — reload. Playback stops on
+  computer power loss/reset/close.
 
 - **Standalone libraries for SC-OS** (independent, include only what you need):
   - [`samples/https.lua`](samples/https.lua) — generic async HTTP(S) client over

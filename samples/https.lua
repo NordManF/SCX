@@ -43,10 +43,13 @@ function HTTPS.get(url, callback, opts)
   if type(callback) ~= "function" then
     error("HTTPS.get(url, callback, opts): callback must be a function", 2)
   end
+  if not sc.http then
+    error("sc.http is not available", 2)
+  end
   opts = opts or {}
   local timeout = opts.timeout or opts.timeout_ms or 15000
   return sc.http.get(url, function(ok, status, body)
-    callback(ok, status, body, (not ok) and tostring(body) or nil)
+    callback(ok, status, ok and body or nil, (not ok) and tostring(body) or nil)
   end, timeout)
 end
 

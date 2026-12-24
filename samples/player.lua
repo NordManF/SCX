@@ -8,7 +8,7 @@
 -- audio is approximated through the Speaker component.
 --
 -- Module API (returned table):
---   Player.play(source[, opts])   opts = { display=, speaker=, onEnd=fn(status) }
+--   Player.play(source[, opts])   opts = { display=, speaker=, audio="pc"|"speaker"|"both"|"none", onEnd=fn(status) }
 --   Player.stop()
 --   Player.status()               host status string
 --   Player.isPlaying()            status == "playing"
@@ -25,12 +25,19 @@ local state = {
   last_status = nil,
   on_end = nil,
   display = nil,
+  last_touch_down = false,
 }
 
 local function is_terminal(st)
   if type(st) ~= "string" then return true end
   return st == "ended" or st == "stopped" or st == "idle" or st == "unavailable"
     or st:sub(1, 6) == "error:"
+end
+
+local function is_touch_down(display)
+  if not display or not display.getTouchData then return false end
+  local ok, t = pcall(display.getTouchData)
+  return ok and type(t) == "table" and t.state == 1
 end
 
 function Player.play(source, opts)
@@ -43,13 +50,15 @@ function Player.play(source, opts)
   local speaker = opts.speaker
   if speaker == nil then speaker = sc.getSpeakers()[1] end
   if not sc.player then return nil, "sc.player is not available (update scx-host)" end
-  local ok, err = sc.player.play(source, { display = display, speaker = speaker })
+  local call_ok, ok, err = pcall(sc.player.play, source, { display = display, speaker = speaker, audio = opts.audio })
+  if not call_ok then return nil, tostring(ok) end
   if not ok then return nil, err end
   state.display = display
   state.on_end = opts.onEnd or opts.on_end
   state.active = true
   state.last_status = "starting"
   pcall(display.enableTouchScreen, true)
+  state.last_touch_down = is_touch_down(display)
   return true
 end
 
@@ -69,9 +78,7 @@ function Player.isPlaying()
 end
 
 function Player.isBusy()
-  local st = Player.status()
-  return st == "starting" or st == "resolving video..." or st == "buffering..."
-    or st == "playing" or st:find("download") ~= nil
+  return not is_terminal(Player.status())
 end
 
 -- Call once per onUpdate. Returns the terminal status when playback ends
@@ -102,11 +109,12 @@ function Player.drawLoading(display, title, status)
   display.update()
 end
 
--- Returns true when a touch press was seen (and stops the player).
+-- Returns true when a new touch press edge was seen (and stops the player).
 function Player.checkTouchStop(display)
-  if not display or not display.getTouchData then return false end
-  local ok, t = pcall(display.getTouchData)
-  if ok and type(t) == "table" and t.state == 1 then
+  local down = is_touch_down(display)
+  local triggered = down and not state.last_touch_down
+  state.last_touch_down = down
+  if triggered then
     Player.stop()
     return true
   end

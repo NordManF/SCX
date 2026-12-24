@@ -28,11 +28,36 @@ local YT = {}
 
 local function json_unescape(s)
   if not s then return nil end
-  s = s:gsub("\\u0026", "&")
-  s = s:gsub("\\/", "/")
-  s = s:gsub('\\"', '"')
-  s = s:gsub("\\\\", "\\")
-  return s
+  return (s:gsub('\\(["\\/bfnrtu])', function(c)
+    if c == '"' then return '"'
+    elseif c == '\\' then return '\\'
+    elseif c == '/' then return '/'
+    elseif c == 'b' then return '\b'
+    elseif c == 'f' then return '\f'
+    elseif c == 'n' then return '\n'
+    elseif c == 'r' then return '\r'
+    elseif c == 't' then return '\t'
+    end
+    return '\\u'
+  end):gsub("\\u0026", "&"):gsub("\\u003c", "<"):gsub("\\u003e", ">"):gsub("\\u0027", "'"))
+end
+
+local function match_json_string(chunk, prefix_pat)
+  local _, e = chunk:find(prefix_pat)
+  if not e then return nil end
+  local i = e + 1
+  local len = #chunk
+  while i <= len do
+    local ch = chunk:sub(i, i)
+    if ch == '\\' then
+      i = i + 2
+    elseif ch == '"' then
+      return chunk:sub(e + 1, i - 1)
+    else
+      i = i + 1
+    end
+  end
+  return nil
 end
 
 local function url_encode(s)
@@ -61,16 +86,16 @@ function YT.parseSearch(html)
     local chunk = string.sub(html, s, math.min(#html, s + 3500))
     local id = chunk:match('"videoId":"([%w_-]+)"')
     if id and not seen[id] then
-      local title = chunk:match('"title":{"runs":%[{"text":"([^"]*)"')
-        or chunk:match('"title":{"simpleText":"([^"]*)"')
+      local title = match_json_string(chunk, '"title":{"runs":%[{"text":"')
+        or match_json_string(chunk, '"title":{"simpleText":"')
       if title then
         seen[id] = true
-        local channel = chunk:match('"longBylineText":{"runs":%[{"text":"([^"]*)"')
-          or chunk:match('"ownerText":{"runs":%[{"text":"([^"]*)"')
-          or chunk:match('"shortBylineText":{"runs":%[{"text":"([^"]*)"')
-        local length = chunk:match('"lengthText":.-"simpleText":"([^"]*)"')
-        local published = chunk:match('"publishedTimeText":{"simpleText":"([^"]*)"')
-        local views = chunk:match('"viewCountText":{"simpleText":"([^"]*)"')
+        local channel = match_json_string(chunk, '"longBylineText":{"runs":%[{"text":"')
+          or match_json_string(chunk, '"ownerText":{"runs":%[{"text":"')
+          or match_json_string(chunk, '"shortBylineText":{"runs":%[{"text":"')
+        local length = match_json_string(chunk, '"lengthText":.-"simpleText":"')
+        local published = match_json_string(chunk, '"publishedTimeText":{"simpleText":"')
+        local views = match_json_string(chunk, '"viewCountText":{"simpleText":"')
         out[#out + 1] = {
           id = id,
           title = json_unescape(title),
@@ -114,7 +139,7 @@ end
 -- Fetches the JPEG thumbnail bytes: callback(ok, jpegBytes, status)
 function YT.fetchThumbnail(id, callback, quality)
   return sc.http.get(YT.thumbnailUrl(id, quality), function(ok, status, body)
-    if ok and #body > 0 then
+    if ok and type(body) == "string" and #body > 0 then
       callback(true, body, status)
     else
       callback(false, nil, tostring(body))
@@ -132,8 +157,8 @@ function YT.oembed(id, callback)
       callback(false, nil, tostring(body))
       return
     end
-    local t = sc.json.toTable(body)
-    if type(t) ~= "table" then
+    local okj, t = pcall(sc.json.toTable, body)
+    if not okj or type(t) ~= "table" then
       callback(false, nil, "bad oembed json")
       return
     end
@@ -185,8 +210,10 @@ function YT.drawCard(display, x, y, w, h, item, thumbBytes, fontName, selected)
     local iw = h - 6
     local ih = math.floor(iw * 9 / 16)
     if ih > h - 6 then ih = h - 6; iw = math.floor(ih * 16 / 9) end
-    display.drawJpeg(x + 3, y + 3, iw, ih, thumbBytes)
-    tw = iw + 6
+    if iw > 0 and ih > 0 then
+      pcall(display.drawJpeg, x + 3, y + 3, iw, ih, thumbBytes)
+      tw = iw + 6
+    end
   end
   display.drawText(x + 3 + tw, y + 3, item.title or "?", "ffffff",
     fontName or "Lexis", w - tw - 8, true)

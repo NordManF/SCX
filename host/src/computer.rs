@@ -1508,8 +1508,25 @@ fn make_host(
         t.set(
             "player_start",
             lua.create_function(
-                move |_lua, (url, display_id, w, h, speaker_id): (String, u32, u32, u32, Option<u32>)| {
-                    crate::media::start(cid, url, display_id, w, h, speaker_id).map_err(a_err)
+                move |_lua,
+                      (url, display_id, w, h, speaker_id, audio_mode): (
+                    String,
+                    u32,
+                    u32,
+                    u32,
+                    Option<u32>,
+                    Option<String>,
+                )| {
+                    crate::media::start_with_audio(
+                        cid,
+                        url,
+                        display_id,
+                        w,
+                        h,
+                        speaker_id,
+                        audio_mode.as_deref().unwrap_or("pc"),
+                    )
+                    .map_err(a_err)
                 },
             )?,
         )?;
@@ -1655,6 +1672,13 @@ fn make_host(
     Ok(t)
 }
 
+impl Drop for Computer {
+    fn drop(&mut self) {
+        crate::media::stop(self.cid);
+        crate::http::cancel_owner(self.cid);
+    }
+}
+
 impl Computer {
     pub fn new(
         cid: u32,
@@ -1754,6 +1778,8 @@ impl Computer {
         files: Option<HashMap<String, String>>,
         components: Option<Value>,
     ) -> Response {
+        crate::media::stop(self.cid);
+        crate::http::cancel_owner(self.cid);
         if let Some(f) = files {
             *self.files.borrow_mut() = f;
         }
@@ -1868,6 +1894,9 @@ impl Computer {
                 if let LV::Function(pf) = pump {
                     let _ = pf.call::<()>(());
                 }
+            }
+            if matches!(name, "onPowerLoss" | "onDestroy" | "onLoad" | "onReload") {
+                crate::media::stop(self.cid);
             }
             let val: LV = self.env.get(name)?;
             let f = match val {

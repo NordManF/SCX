@@ -2156,7 +2156,8 @@ local function build_sc(e)
     -- sc.player: built-in media player (video -> display, audio -> Speaker)
     -- ------------------------------------------------------------------
     sc.player = {
-        -- play(urlOrVideoId[, { display = displayProxy, speaker = speakerProxy }])
+        -- play(urlOrVideoId[, { display = displayProxy, speaker = speakerProxy,
+        --                       audio = "pc" | "speaker" | "both" | "none" }])
         play = function(urlOrId, opts)
             if _type(urlOrId) ~= "string" or urlOrId == "" then
                 _error("sc.player.play(urlOrId[, opts]): url or video id expected", 2)
@@ -2166,9 +2167,10 @@ local function build_sc(e)
             if disp == nil then _error("sc.player.play: no display connected", 2) end
             local did = disp.getId()
             local w, h = disp.getDimensions()
-            local spk = opts.speaker or sc.getSpeakers()[1]
+            local spk = opts.speaker
+            if spk == nil then spk = sc.getSpeakers()[1] end
             local sid = nil
-            if spk ~= nil and spk.getId then sid = spk.getId() end
+            if spk and spk.getId then sid = spk.getId() end
             local url = urlOrId
             -- Full http(s) URLs, absolute local paths (C:\\..., /...) are
             -- passed through; anything else is treated as a YouTube video id.
@@ -2178,7 +2180,14 @@ local function build_sc(e)
                 url = "https://www.youtube.com/watch?v=" .. url
             end
             if not HOST.player_start then _error("sc.player unavailable", 2) end
-            return HOST.player_start(url, did, w, h, sid)
+            local audio = opts.audio
+            if audio == nil then audio = "pc" end
+            if audio ~= "pc" and audio ~= "speaker" and audio ~= "both" and audio ~= "none" then
+                _error("sc.player.play: opts.audio must be 'pc', 'speaker', 'both' or 'none'", 2)
+            end
+            local ok, res = _pcall(HOST.player_start, url, did, w, h, sid, audio)
+            if ok then return res end
+            return nil, _tostring(res)
         end,
         stop = function()
             if HOST.player_stop then _pcall(HOST.player_stop) end
