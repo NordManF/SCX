@@ -158,6 +158,17 @@ function YT.play(idOrUrl)
   return sc.openUrl(YT.watchUrl(id))
 end
 
+-- Plays the video INSIDE the game display via the built-in SCX media
+-- player (sc.player): video is decoded by ffmpeg on the host and written to
+-- the display at its native resolution (30 fps); audio is approximated as
+-- notes through the Speaker component. opts = { display = ..., speaker = ... }.
+function YT.watch(idOrUrl, opts)
+  local id = YT.extractId(idOrUrl) or idOrUrl
+  if type(id) ~= "string" or id == "" then return nil, "bad video id" end
+  if not sc.player then return nil, "sc.player is not available (update scx-host)" end
+  return sc.player.play(YT.watchUrl(id), opts)
+end
+
 -- Optional helper: draw a video card (thumbnail via drawJpeg + title/meta).
 -- thumbBytes is the binary JPEG from YT.fetchThumbnail.
 function YT.drawCard(display, x, y, w, h, item, thumbBytes, fontName, selected)
