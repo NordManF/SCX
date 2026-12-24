@@ -129,7 +129,9 @@ localId мода, старые миры, существующие скрипты
   браузере через `sc.openUrl`. Демо-страница:
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` поиск, `w/s` выбор,
   `e`/Enter — встроенный плеер (звук `audio="net"`: реальный на ПК и у
-  всех игроков в MP, затухает с расстоянием), `b` — браузер, `r` — обновить.
+  всех игроков в MP, затухает с расстоянием), `b` — браузер, `r` — обновить,
+  `m` — режим звука (`net`/`pc`/`speaker`/`both`/`none`), во время ролика
+  `[`/`]` — сдвиг задержки звука у клиентов на ∓0.1 с, `a` — авто, `q` — стоп.
   Плеер останавливается при выключении питания/сбросе/закрытии компьютера.
 
 - **Отдельные библиотеки для SC-OS** (независимы, можно включать по одной):
@@ -352,7 +354,9 @@ files are restored from the backup, SCX files are removed).
   via `sc.openUrl`. Demo page:
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` search, `w/s` select,
   `e`/Enter — built-in player (`audio="net"`: real sound on the host PC and
-  for every player in MP, fading with distance), `b` — browser, `r` — reload.
+  for every player in MP, fading with distance), `b` — browser, `r` — reload,
+  `m` — audio mode (`net`/`pc`/`speaker`/`both`/`none`); while playing `[`/`]`
+  shift client audio delay by ∓0.1 s, `a` — auto, `q` — stop.
   Playback stops on computer power loss/reset/close.
 
 - **Standalone libraries for SC-OS** (independent, include only what you need):

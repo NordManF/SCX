@@ -223,7 +223,12 @@ local yt = YT
 -- ============================================================================
 -- SCX YOUTUBE BROWSER DEMO (uses the yt.lua library below, embedded)
 -- Display required, Keyboard optional: 1-4 search presets, w/s select,
--- e/Enter play INSIDE display (sc.player; q stops), b open in browser, r reload.
+-- e/Enter play INSIDE display (sc.player), b open in browser, r reload,
+-- m cycle audio mode (net -> pc -> speaker -> both -> none; default "net" =
+-- real sound on the host PC and on every player's PC in multiplayer via
+-- Steam P2P, fading with distance from the display).
+-- While playing: q stops, [ / ] shift client audio delay by -/+ 0.1 s
+-- (A/V sync), a back to automatic delay.
 -- ============================================================================
 local display = sc.getDisplays()[1]
 assert(display, "Connect a Display")
@@ -256,6 +261,35 @@ local searchHttpId = nil
 
 local function log(msg)
   if terminal then pcall(terminal.send, msg) end
+  if sc.console and sc.console.log then pcall(sc.console.log, "[yt] %s", tostring(msg)) end
+end
+
+-- audio test controls (real MP audio: audio="net" + distance fade)
+local AUDIO_MODES = { "net", "pc", "speaker", "both", "none" }
+local audioMode = "net"
+local audioDelay = -1 -- seconds; -1 = automatic (A/V sync)
+local playKeyPrev = nil
+
+local function delayLabel()
+  if audioDelay >= 0 then return string.format("%.1f s", audioDelay) end
+  return "auto"
+end
+
+local function setDelay(sec)
+  audioDelay = sec
+  if audioDelay < 0 then audioDelay = -1 end
+  local ok, err = sc.player.setAudioDelay((audioDelay >= 0) and audioDelay or -1)
+  log("audio delay " .. delayLabel() .. " -> " .. tostring(ok) .. " " .. tostring(err))
+end
+
+local function cycleAudioMode()
+  local idx = 1
+  for i, m in ipairs(AUDIO_MODES) do
+    if m == audioMode then idx = i end
+  end
+  audioMode = AUDIO_MODES[(idx % #AUDIO_MODES) + 1]
+  toast = "Audio: " .. audioMode .. "  delay: " .. delayLabel()
+  log("audio mode -> " .. audioMode)
 end
 
 local function ensureThumbs()
@@ -300,7 +334,8 @@ function redraw()
     end
   end
   display.drawFilledRect(1, H - 14, W, 14, "202020")
-  local foot = toast or "1-4 search w/s sel e play b browser r reload"
+  local foot = toast or ("1-4 search w/s sel e play b browser r reload m audio:" .. audioMode
+    .. " delay:" .. delayLabel())
   display.drawText(4, H - 11, foot, "b0b0b0", FONT, W - 8, false)
   display.update()
 end
@@ -340,13 +375,17 @@ end
 local function play(i)
   local it = items[i]
   if not it then return end
-  -- audio = "net": real audio on this PC (fades with distance from the
-  -- display) and streamed to every player in the world over Steam P2P.
-  local ok, err = yt.watch(it.id, { audio = "net" })
+  -- audio = "net" (default): real audio on this PC (fades with distance from
+  -- the display) and streamed to every player in the world over Steam P2P.
+  local opts = { audio = audioMode }
+  if audioDelay >= 0 then opts.audioDelay = audioDelay end
+  local ok, err = yt.watch(it.id, opts)
   if ok then
     playing = true
     toast = nil
-    log("YT player start: " .. it.title)
+    playKeyPrev = nil
+    log("YT player start: " .. it.title .. " [audio=" .. audioMode
+      .. " delay=" .. delayLabel() .. "]")
   else
     toast = "Player failed: " .. tostring(err)
     redraw()
@@ -430,7 +469,9 @@ function onUpdate()
         if it then
           display.drawText(6, 70, it.title or "", "ffffff", FONT, W - 12, true)
         end
-        display.drawText(4, H - 12, "tap / q to cancel", "9fb7d9", FONT, W - 8, false)
+        display.drawText(6, 96, "audio: " .. audioMode .. "  delay: " .. delayLabel(),
+          "9fb7d9", FONT, W - 12, false)
+        display.drawText(4, H - 12, "tap / q cancel  [ ] delay  a auto", "9fb7d9", FONT, W - 8, false)
         display.update()
       end
     end
@@ -438,12 +479,24 @@ function onUpdate()
       local ok, pressed = pcall(keyboard.isPressed)
       if ok and pressed == true then
         local okK, key = pcall(keyboard.getLatestKeystroke)
-        if okK and key == "q" then
-          sc.player.stop()
-          playing = false
-          toast = "Stopped"
-          redraw()
+        if okK and key and key ~= "" and key ~= playKeyPrev then
+          playKeyPrev = key
+          if key == "q" then
+            sc.player.stop()
+            playing = false
+            toast = "Stopped"
+            redraw()
+          elseif key == "[" or key == "]" then
+            local base = audioDelay
+            if base < 0 then base = 0.2 end
+            local step = (key == "]") and 0.1 or -0.1
+            setDelay(math.max(0, base + step))
+          elseif key == "a" then
+            setDelay(-1)
+          end
         end
+      else
+        playKeyPrev = nil
       end
     end
     return
@@ -472,6 +525,9 @@ function onUpdate()
           open_browser(selected)
         elseif key == "r" then
           run_search(query)
+        elseif key == "m" then
+          cycleAudioMode()
+          redraw()
         end
       end
     else
