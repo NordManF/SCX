@@ -3,8 +3,13 @@
 --
 -- Depends on SCX host extras (already in scx-host):
 --   sc.http.get(url, cb[, timeout])   async HTTP(S) GET (binary-safe body)
+--   sc.player.play(...)               built-in media player (video + Speaker)
 --   sc.openUrl(url)                   open URL in the PC default browser
 --   display.drawJpeg(x,y,w,h,bytes)   draw a JPEG from raw bytes
+--
+-- Layering: this is the YouTube-specific layer. For other tasks SC-OS can
+-- use the independent libraries `https.lua` (generic HTTP(S) client) and
+-- `player.lua` (generic media player) without pulling in YouTube code.
 --
 -- Usage:
 --   local yt = require("/yt.lua")      -- or inline into SC-OS build

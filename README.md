@@ -115,6 +115,17 @@ localId мода, старые миры, существующие скрипты
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` поиск, `w/s` выбор,
   `e`/Enter — встроенный плеер, `b` — браузер, `r` — обновить.
 
+- **Отдельные библиотеки для SC-OS** (независимы, можно включать по одной):
+  - [`samples/https.lua`](samples/https.lua) — общий асинхронный HTTP(S)-клиент
+    поверх `sc.http`: `get/getText/getJson/cancel/encode/buildQuery`
+    (бинарно-безопасное тело, JSON-парсинг, таймауты);
+  - [`samples/player.lua`](samples/player.lua) — общий медиаплеер поверх
+    `sc.player`: `play/stop/status/isPlaying/isBusy/poll/checkTouchStop/drawLoading`,
+    источники — YouTube id/URL, прямой https-видео-URL или локальный файл на ПК
+    хоста;
+  - [`samples/yt.lua`](samples/yt.lua) — YouTube-слой поверх них (поиск,
+    обложки, oEmbed, `yt.watch`/`yt.play`).
+
 Примеры: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua) (корутины,
 метрики, fs, LAN, HTTP, свой шрифт и спрайт), [`samples/yt_demo.lua`](samples/yt_demo.lua)
 (YouTube-страница с обложками), [`samples/youtube_demo.lua`](samples/youtube_demo.lua)
@@ -131,7 +142,7 @@ installer/  scx-setup.exe: оверлей поверх воркшоп-мода, 
 mod-src/    SCX-скрипты мода: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json ассеты экранов SCXScreen_0..15
 tools/      генератор экранных ассетов
-samples/    примеры (scx_extras_demo.lua, yt.lua, yt_demo.lua, youtube_demo.lua, badapple_512.lua)
+samples/    примеры и библиотеки (https.lua, player.lua, yt.lua, yt_demo.lua, scx_extras_demo.lua, youtube_demo.lua, badapple_512.lua)
 docs/       протокол
 patch_mod.py, sync_modules.py  — подготовка overlay и модулей для сборки
 ```
@@ -309,6 +320,16 @@ files are restored from the backup, SCX files are removed).
   [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` search, `w/s` select,
   `e`/Enter — built-in player, `b` — browser, `r` — reload.
 
+- **Standalone libraries for SC-OS** (independent, include only what you need):
+  - [`samples/https.lua`](samples/https.lua) — generic async HTTP(S) client over
+    `sc.http`: `get/getText/getJson/cancel/encode/buildQuery` (binary-safe body,
+    JSON parsing, timeouts);
+  - [`samples/player.lua`](samples/player.lua) — generic media player over
+    `sc.player`: `play/stop/status/isPlaying/isBusy/poll/checkTouchStop/drawLoading`;
+    sources: YouTube id/URL, direct https video URL or a local file on the host PC;
+  - [`samples/yt.lua`](samples/yt.lua) — YouTube layer on top (search, covers,
+    oEmbed, `yt.watch`/`yt.play`).
+
 Examples: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua)
 (coroutines, metrics, fs, LAN, HTTP, custom font and sprite),
 [`samples/yt_demo.lua`](samples/yt_demo.lua) (YouTube page with covers),
@@ -326,7 +347,7 @@ installer/  scx-setup.exe: overlay on top of the Workshop mod, backup, rollback,
 mod-src/    SCX mod scripts: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json assets for SCXScreen_0..15
 tools/      screen asset generator
-samples/    examples (scx_extras_demo.lua, yt.lua, yt_demo.lua, youtube_demo.lua, badapple_512.lua)
+samples/    examples and libraries (https.lua, player.lua, yt.lua, yt_demo.lua, scx_extras_demo.lua, youtube_demo.lua, badapple_512.lua)
 docs/       protocol
 patch_mod.py, sync_modules.py  — overlay and module preparation for the build
 ```

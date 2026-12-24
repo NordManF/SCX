@@ -2113,7 +2113,11 @@ local function build_sc(e)
             local sid = nil
             if spk ~= nil and spk.getId then sid = spk.getId() end
             local url = urlOrId
-            if not _string_find(url, "^https?://") then
+            -- Full http(s) URLs, absolute local paths (C:\\..., /...) are
+            -- passed through; anything else is treated as a YouTube video id.
+            if not _string_find(url, "^https?://")
+                and not _string_find(url, "^/")
+                and not _string_find(url, "^[a-zA-Z]:[\\/]") then
                 url = "https://www.youtube.com/watch?v=" .. url
             end
             if not HOST.player_start then _error("sc.player unavailable", 2) end

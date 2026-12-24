@@ -334,6 +334,15 @@ pub fn poll(cid: u32) -> Pumped {
     }
 }
 
+fn add_input(cmd: &mut Command, url: &str) {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        cmd.arg("-user_agent").arg(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        );
+    }
+    cmd.arg("-i").arg(url);
+}
+
 fn worker(
     cid: u32,
     url: &str,
@@ -342,30 +351,33 @@ fn worker(
     sh: &Arc<Shared>,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
+    let _ = cid;
     let ffmpeg = ensure_ffmpeg(sh)?;
     if sh.stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let tmpdir = std::env::temp_dir();
-    let media_path: PathBuf;
     let lower = url.to_ascii_lowercase();
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    let is_local = !is_http && std::path::Path::new(url).is_file();
     let is_youtube = lower.contains("youtube.com") || lower.contains("youtu.be");
-    if is_youtube || !lower.starts_with("http") {
+    let inputs: Vec<String>;
+    if is_local {
+        inputs = vec![url.to_string()];
+    } else if is_youtube || !is_http {
         let ytdlp = ensure_ytdlp(sh)?;
         let deno = ensure_deno(sh)?;
         if sh.stop.load(Ordering::SeqCst) {
             return Ok(());
         }
         set_state(sh, "resolving video...");
-        let out_pattern = tmpdir.join(format!("scx_play_{}.%(ext)s", cid));
         let url_full = if lower.starts_with("http") {
             url.to_string()
         } else {
             format!("https://www.youtube.com/watch?v={}", url)
         };
-        let mut cmd = Command::new(&ytdlp);
         let deno_arg = format!("deno:{}", deno.display());
         let ff_loc = tool_dir();
+        let mut cmd = Command::new(&ytdlp);
         cmd.args([
             "--no-playlist",
             "--no-warnings",
@@ -374,15 +386,9 @@ fn worker(
             &deno_arg,
             "--ffmpeg-location",
             &ff_loc.to_string_lossy(),
-            "--merge-output-format",
-            "mp4",
-            "--print",
-            "after_move:filepath",
+            "-g",
             "-f",
             "bv*[ext=mp4][vcodec^=avc1][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b[ext=mp4]/18/b",
-            "--force-overwrites",
-            "-o",
-            &out_pattern.to_string_lossy(),
             &url_full,
         ]);
         cmd.stdin(Stdio::null())
@@ -393,24 +399,19 @@ fn worker(
         if let Ok(mut c) = children.lock() {
             c.push(child);
         }
-        // wait for completion, honoring stop
-        let path_line: String = {
-            let sh2 = sh.clone();
+        let stdout: String = {
             let mut stdout = String::new();
             loop {
-                if sh2.stop.load(Ordering::SeqCst) {
+                if sh.stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                // poll state
                 let done = {
                     let mut c = children.lock().unwrap();
                     if let Some(ch) = c.last_mut() {
                         match ch.try_wait() {
                             Ok(Some(status)) => {
                                 if let Some(mut out) = ch.stdout.take() {
-                                    let mut s = String::new();
-                                    let _ = out.read_to_string(&mut s);
-                                    stdout = s;
+                                    let _ = out.read_to_string(&mut stdout);
                                 }
                                 Some(status.success())
                             }
@@ -423,56 +424,50 @@ fn worker(
                 };
                 if let Some(ok) = done {
                     if !ok {
-                        return Err("yt-dlp failed to download video".into());
+                        return Err("yt-dlp failed to resolve video".into());
                     }
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(100));
             }
             stdout
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
         };
         if let Ok(mut c) = children.lock() {
             c.clear();
         }
-        let p = if !path_line.is_empty() {
-            PathBuf::from(path_line)
-        } else {
-            tmpdir.join(format!("scx_play_{}.mp4", cid))
-        };
-        if !p.is_file() {
-            return Err("downloaded video file not found".into());
+        let urls: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+            .collect();
+        if urls.is_empty() {
+            return Err("yt-dlp returned no stream URLs".into());
         }
-        media_path = p;
+        inputs = urls;
     } else {
-        set_state(sh, "downloading media...");
-        let p = tmpdir.join(format!("scx_play_{}.mp4", cid));
-        crate::http::download_file(url, &p)?;
-        media_path = p;
+        inputs = vec![url.to_string()];
     }
     if sh.stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    set_state(sh, "playing");
-    spawn_audio(&ffmpeg, &media_path, sh, children)?;
-    // Video process: realtime, scaled to fit display, 30 fps, raw RGB24.
+    set_state(sh, "buffering...");
+    spawn_audio(&ffmpeg, &inputs, sh, children)?;
+    // Video process: streamed over HTTPS, realtime, scaled to fit display,
+    // 30 fps, raw RGB24.
     let vf = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30",
         w = w,
         h = h
     );
     let mut vcmd = Command::new(&ffmpeg);
+    vcmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+    for u in &inputs {
+        add_input(&mut vcmd, u);
+    }
+    if inputs.len() >= 2 {
+        vcmd.args(["-map", "0:v:0"]);
+    }
     vcmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-re",
-        "-i",
-        &media_path.to_string_lossy(),
         "-an",
         "-vf",
         &vf,
@@ -482,12 +477,15 @@ fn worker(
         "rgb24",
         "pipe:1",
     ]);
-    vcmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    vcmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
     hide_window(&mut vcmd);
     let mut child = vcmd.spawn().map_err(|e| format!("ffmpeg start: {}", e))?;
     let mut stdout = child.stdout.take().ok_or_else(|| "ffmpeg stdout".to_string())?;
     let frame_size = (w as usize) * (h as usize) * 3;
     let mut buf = vec![0u8; frame_size];
+    let mut first = true;
     loop {
         if sh.stop.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -496,6 +494,10 @@ fn worker(
         }
         match stdout.read_exact(&mut buf) {
             Ok(()) => {
+                if first {
+                    first = false;
+                    set_state(sh, "playing");
+                }
                 let seq = sh.seq.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Ok(mut latest) = sh.latest.lock() {
                     *latest = Some(Frame {
@@ -512,9 +514,10 @@ fn worker(
             }
         }
     }
-    let _ = std::fs::remove_file(&media_path);
     if sh.stop.load(Ordering::SeqCst) {
         set_state(sh, "stopped");
+    } else if first {
+        set_state(sh, "error: no video frames decoded");
     } else {
         set_state(sh, "ended");
     }
@@ -523,18 +526,15 @@ fn worker(
 
 fn spawn_audio(
     ffmpeg: &Path,
-    file: &Path,
+    inputs: &[String],
     sh: &Arc<Shared>,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
+    let audio_src = if inputs.len() >= 2 { &inputs[1] } else { &inputs[0] };
     let mut acmd = Command::new(ffmpeg);
+    acmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+    add_input(&mut acmd, audio_src);
     acmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-re",
-        "-i",
-        &file.to_string_lossy(),
         "-vn",
         "-ac",
         "1",
@@ -544,10 +544,15 @@ fn spawn_audio(
         "s16le",
         "pipe:1",
     ]);
-    acmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    acmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
     hide_window(&mut acmd);
     let mut child = acmd.spawn().map_err(|e| format!("ffmpeg audio start: {}", e))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| "ffmpeg audio stdout".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg audio stdout".to_string())?;
     if let Ok(mut c) = children.lock() {
         c.push(child);
     }
@@ -565,8 +570,6 @@ fn spawn_audio(
             let rms = (samples.iter().map(|v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
             if rms > 300.0 {
                 let freq = estimate_freq(&samples, 8000.0).unwrap_or(440.0);
-                // Map 110 Hz .. 3520 Hz logarithmically onto the 0..1 pitch
-                // parameter of the mod's instruments.
                 let pitch = ((freq / 110.0).log2() / 5.0).clamp(0.0, 1.0) as f64;
                 if let Ok(mut q) = sh2.notes.lock() {
                     if q.len() < 8 {

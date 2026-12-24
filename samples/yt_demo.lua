@@ -362,12 +362,23 @@ function onUpdate()
   tick = tick + 1
   poll_touch()
   if playing then
-    if tick % 20 == 0 then
+    if tick % 10 == 0 then
       local st = sc.player.status()
       if st == "ended" or st == "stopped" or st:sub(1, 6) == "error:" then
         playing = false
         toast = "Playback: " .. st
         redraw()
+      elseif st ~= "playing" then
+        display.clear("0f0f0f")
+        display.drawFilledRect(1, 1, W, 24, "cc0000")
+        display.drawText(6, 6, "YouTube Player", "ffffff", FONT, 140, false)
+        display.drawText(6, 44, "Loading: " .. tostring(st), "ffff66", FONT, W - 12, true)
+        local it = items[selected]
+        if it then
+          display.drawText(6, 70, it.title or "", "ffffff", FONT, W - 12, true)
+        end
+        display.drawText(4, H - 12, "tap / q to cancel", "9fb7d9", FONT, W - 8, false)
+        display.update()
       end
     end
     if keyboard then
