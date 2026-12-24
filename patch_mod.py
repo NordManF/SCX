@@ -102,20 +102,24 @@ function ComputerClass:sv_scxAudioNetTick()
         if steamId then
             local did = tonumber(res.display) or 0
             local delayMs = tonumber(res.delayMs) or -1
+            local vol = tonumber(res.volume)
+            if vol == nil then vol = 1 end
+            if vol < 0 then vol = 0 elseif vol > 1 then vol = 1 end
             if not st then
-                st = { host = tostring(steamId), cid = self.shape.id, did = did, delay = -1, nextTick = 0 }
+                st = { host = tostring(steamId), cid = self.shape.id, did = did, delay = -1, vol = -1, nextTick = 0 }
                 self.sv.scxAudioNet = st
                 if scx.audio_host then pcall(scx.audio_host, true) end
             end
             st.host = tostring(steamId)
             st.did = did
-            local changed = (st.delay ~= delayMs)
+            local changed = (st.delay ~= delayMs) or (math.abs((st.vol or -1) - vol) > 0.004)
             st.delay = delayMs
+            st.vol = vol
             if changed or tick >= (st.nextTick or 0) then
                 st.nextTick = tick + 60
                 local pos = scx_audio_display_pos(self, did)
                 local data = {
-                    host = st.host, cid = st.cid, did = did, delay = delayMs,
+                    host = st.host, cid = st.cid, did = did, delay = delayMs, vol = vol,
                     x = pos and pos.x or 0, y = pos and pos.y or 0, z = pos and pos.z or 0,
                     minD = SCX_AUDIO_MIN_DIST, maxD = SCX_AUDIO_MAX_DIST,
                 }
@@ -158,6 +162,10 @@ function ComputerClass:cl_scxAudioNet(data)
     aud.cid = tonumber(data.cid) or 0
     aud.did = tonumber(data.did) or 0
     aud.delay = tonumber(data.delay) or -1
+    local vol = tonumber(data.vol)
+    if vol == nil then vol = 1 end
+    if vol < 0 then vol = 0 elseif vol > 1 then vol = 1 end
+    aud.vol = vol
     aud.x = tonumber(data.x) or 0
     aud.y = tonumber(data.y) or 0
     aud.z = tonumber(data.z) or 0
@@ -165,7 +173,7 @@ function ComputerClass:cl_scxAudioNet(data)
     aud.maxD = tonumber(data.maxD) or SCX_AUDIO_MAX_DIST
     aud.lastSeen = tick
     if sm.isHost ~= true and scx and scx.audio_net_join then
-        pcall(scx.audio_net_join, aud.host, aud.cid, aud.delay)
+        pcall(scx.audio_net_join, aud.host, aud.cid, aud.delay, aud.vol)
     end
 end
 

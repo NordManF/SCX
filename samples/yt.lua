@@ -190,10 +190,13 @@ end
 
 -- Plays the video INSIDE the game display via the built-in SCX media
 -- player (sc.player): video is decoded by ffmpeg on the host and written to
--- the display at its native resolution (30 fps). opts are passed to
--- sc.player.play: { display=, speaker=, audio="speaker"|"pc"|"net"|"both"|"none",
--- audioDelay=seconds }. audio="net" plays real audio (attenuated by distance
--- from the display) on this PC and streams it to all multiplayer clients.
+-- the display (full screen or sub-rectangle at 30 fps). opts are passed to
+-- sc.player.play: { display=, speaker=, x=1, y=1, w=, h=, volume=0..1,
+-- audio="speaker"|"pc"|"net"|"both"|"none", audioDelay=seconds }.
+-- Control playback with sc.player.pause/resume/togglePause/isPaused/seek/seekBy,
+-- setVolume/getVolume, getPosition/getDuration/getState, setAudioDelay and stop.
+-- audio="net" plays real audio (attenuated by distance from the display and
+-- scaled by volume) on this PC and streams it to all multiplayer clients.
 function YT.watch(idOrUrl, opts)
   local id = YT.extractId(idOrUrl) or idOrUrl
   if type(id) ~= "string" or id == "" then return nil, "bad video id" end

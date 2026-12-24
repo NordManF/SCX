@@ -1509,8 +1509,10 @@ fn make_host(
             "player_start",
             lua.create_function(
                 move |_lua,
-                      (url, display_id, w, h, speaker_id, audio_mode, audio_delay_ms): (
+                      (url, display_id, x, y, w, h, speaker_id, audio_mode, audio_delay_ms): (
                     String,
+                    u32,
+                    u32,
                     u32,
                     u32,
                     u32,
@@ -1522,6 +1524,8 @@ fn make_host(
                         cid,
                         url,
                         display_id,
+                        x,
+                        y,
                         w,
                         h,
                         speaker_id,
@@ -1550,6 +1554,42 @@ fn make_host(
                 Ok(())
             })?,
         )?;
+        t.set(
+            "player_pause",
+            lua.create_function(move |_lua, paused: bool| {
+                crate::media::set_paused(cid, paused);
+                Ok(())
+            })?,
+        )?;
+        t.set(
+            "player_seek",
+            lua.create_function(move |_lua, ms: i64| {
+                crate::media::seek_ms(cid, ms.max(0) as u64);
+                Ok(())
+            })?,
+        )?;
+        t.set(
+            "player_set_volume",
+            lua.create_function(move |_lua, v: f64| {
+                crate::media::set_volume(cid, v as f32);
+                Ok(())
+            })?,
+        )?;
+        t.set(
+            "player_get_volume",
+            lua.create_function(move |_lua, _: ()| Ok(crate::media::get_volume(cid) as f64))?,
+        )?;
+        t.set(
+            "player_pos",
+            lua.create_function(move |lua, _: ()| {
+                let tbl = lua.create_table()?;
+                tbl.set("pos", crate::media::get_pos_ms(cid))?;
+                tbl.set("dur", crate::media::get_dur_ms(cid))?;
+                tbl.set("paused", crate::media::is_paused(cid))?;
+                tbl.set("status", crate::media::status(cid))?;
+                Ok(tbl)
+            })?,
+        )?;
     }
     {
         let displays = displays.clone();
@@ -1563,10 +1603,34 @@ fn make_host(
                         .cmds
                         .push(crate::media::note_cmd(sp, pitch, note, dur));
                 }
-                if let Some((did, w, h, rgb)) = p.frame {
+                if let Some((did, x, y, w, h, rgb)) = p.frame {
                     let mut d = displays.borrow_mut();
-                    if let Some(disp) = d.get_mut(&did) {
-                        disp.set_frame_rgb24(w, h, &rgb);
+                    let is_multi = d
+                        .get(&did)
+                        .and_then(|disp| disp.multi())
+                        .is_some();
+                    if is_multi {
+                        if let Some(mut comp) = d.remove(&did) {
+                            comp.set_frame_rgb24_rect(x, y, w, h, w, h, &rgb);
+                            comp.apply_pending_now();
+                            if let Some(info) = comp.multi().cloned() {
+                                let cols = info.cols.max(1) as usize;
+                                let rows = info.rows.max(1) as usize;
+                                let cw = (comp.width as usize / cols).max(1);
+                                let ch = (comp.height as usize / rows).max(1);
+                                for (i, child_id) in info.children.iter().enumerate() {
+                                    let col = i % cols;
+                                    let row = i / cols;
+                                    if let Some(mut child) = d.remove(child_id) {
+                                        child.blit_from(&comp, col * cw, row * ch, cw, ch);
+                                        d.insert(*child_id, child);
+                                    }
+                                }
+                            }
+                            d.insert(did, comp);
+                        }
+                    } else if let Some(disp) = d.get_mut(&did) {
+                        disp.set_frame_rgb24_rect(x, y, w, h, w, h, &rgb);
                     }
                 }
                 Ok(())

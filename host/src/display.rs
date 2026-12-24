@@ -824,33 +824,72 @@ impl Display {
         merge_rects(all)
     }
 
-    /// Writes an RGB24 frame (w x h, already scaled to the display size) into
-    /// the canvas and schedules a mirror commit. Used by the media player.
-    pub fn set_frame_rgb24(&mut self, fw: u32, fh: u32, rgb: &[u8]) {
-        let dw = self.width as usize;
-        let dh = self.height as usize;
-        let fw = fw as usize;
-        let fh = fh as usize;
-        if fw == 0 || fh == 0 || rgb.len() < fw * fh * 3 {
+    /// Writes an RGB24 frame (w x h) into a 1-based destination rectangle
+    /// `(dx, dy, dw, dh)` on the canvas, scaling with nearest-neighbour and
+    /// clipping to canvas bounds. Pending Lua draw ops are rasterized first so
+    /// surrounding UI stays intact and only the video area is marked dirty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_frame_rgb24_rect(
+        &mut self,
+        dx: u32,
+        dy: u32,
+        dw: u32,
+        dh: u32,
+        fw: u32,
+        fh: u32,
+        rgb: &[u8],
+    ) {
+        let cw = self.width as usize;
+        let ch = self.height as usize;
+        let fw_u = fw as usize;
+        let fh_u = fh as usize;
+        let dw_u = dw as usize;
+        let dh_u = dh as usize;
+        if cw == 0
+            || ch == 0
+            || fw_u == 0
+            || fh_u == 0
+            || dw_u == 0
+            || dh_u == 0
+            || rgb.len() < fw_u.saturating_mul(fh_u).saturating_mul(3)
+        {
             return;
         }
-        for y in 0..dh {
-            let sy = y * fh / dh;
-            let src_row = sy * fw * 3;
-            let dst_row = y * dw;
-            for x in 0..dw {
-                let sx = x * fw / dw;
+        if !self.pending.is_empty() {
+            self.apply_pending();
+        }
+        let x0 = dx.saturating_sub(1) as usize;
+        let y0 = dy.saturating_sub(1) as usize;
+        if x0 >= cw || y0 >= ch {
+            return;
+        }
+        let copy_w = dw_u.min(cw - x0);
+        let copy_h = dh_u.min(ch - y0);
+        for ly in 0..copy_h {
+            let sy = ly * fh_u / dh_u;
+            let src_row = sy * fw_u * 3;
+            let dst_row = (y0 + ly) * cw + x0;
+            for lx in 0..copy_w {
+                let sx = lx * fw_u / dw_u;
                 let p = src_row + sx * 3;
-                self.pixels[dst_row + x] =
+                self.pixels[dst_row + lx] =
                     ((rgb[p] as u32) << 16) | ((rgb[p + 1] as u32) << 8) | rgb[p + 2] as u32;
             }
         }
-        self.pending.clear();
-        self.back_color = 0;
-        self.dirty.fill(true);
-        self.dirty_all = true;
+        self.mark_rect(
+            (x0 + 1) as i32,
+            (y0 + 1) as i32,
+            (x0 + copy_w) as i32,
+            (y0 + copy_h) as i32,
+        );
         self.pending_applied = true;
         self.update_flag = true;
+    }
+
+    /// Writes an RGB24 frame (w x h) across the full canvas and schedules a
+    /// mirror commit. Used by the media player.
+    pub fn set_frame_rgb24(&mut self, fw: u32, fh: u32, rgb: &[u8]) {
+        self.set_frame_rgb24_rect(1, 1, self.width, self.height, fw, fh, rgb);
     }
 
     /// Commit pending work; returns binary op block for changed scene or None.
@@ -2003,5 +2042,68 @@ mod mirror_tests {
         assert_eq!(flags & MIRROR_FLAG_RLE, MIRROR_FLAG_RLE);
         assert_eq!(rects[0].4.len(), 300 * 300 * 3);
         assert!(rects[0].4.chunks_exact(3).all(|px| px == [0x77, 0x88, 0x99]));
+    }
+
+    #[test]
+    fn set_frame_rgb24_rect_preserves_surroundings_and_tight_delta() {
+        let mut d = Display::new(30, 128, 128);
+        d.set_mirror(true);
+        d.clear(0x112233);
+        d.pixel_pending(5.0, 5.0, 0x00FF00);
+        d.pixel_pending(120.0, 120.0, 0x0000FF);
+        d.update();
+        let initial = d.commit_mirror_blocks();
+        assert!(!initial.is_empty());
+
+        // Queue a pending Lua op without update() before writing a sub-rect frame.
+        d.pixel_pending(2.0, 2.0, 0xABCDEF);
+        let red_rgb: Vec<u8> = std::iter::repeat([0xFFu8, 0x00, 0x00])
+            .take(16 * 12)
+            .flatten()
+            .collect();
+        d.set_frame_rgb24_rect(33, 33, 32, 24, 16, 12, &red_rgb);
+
+        assert_eq!(d.get_pixel(2, 2), Some(0xABCDEF));
+        assert_eq!(d.get_pixel(5, 5), Some(0x00FF00));
+        assert_eq!(d.get_pixel(120, 120), Some(0x0000FF));
+        assert_eq!(d.get_pixel(32, 33), Some(0x112233));
+        assert_eq!(d.get_pixel(65, 33), Some(0x112233));
+        assert_eq!(d.get_pixel(33, 33), Some(0xFF0000));
+        assert_eq!(d.get_pixel(64, 56), Some(0xFF0000));
+        assert_eq!(d.get_pixel(33, 57), Some(0x112233));
+        let blocks1 = d.commit_mirror_blocks();
+        assert!(!blocks1.is_empty());
+
+        // Second frame with no Lua ops: delta must cover only the video rect (32, 32, 32, 24).
+        let blue_rgb: Vec<u8> = std::iter::repeat([0x00u8, 0x00, 0xFF])
+            .take(16 * 12)
+            .flatten()
+            .collect();
+        d.set_frame_rgb24_rect(33, 33, 32, 24, 16, 12, &blue_rgb);
+        let blocks2 = d.commit_mirror_blocks();
+        assert_eq!(blocks2.len(), 1);
+        let (_, _, _, flags, rects) = decode_mirror(&blocks2[0]);
+        assert_eq!(flags & MIRROR_FLAG_FULL, 0);
+        assert_eq!(rects.len(), 1);
+        assert_eq!((rects[0].0, rects[0].1, rects[0].2, rects[0].3), (32, 32, 32, 24));
+        assert_eq!(rgb(&rects[0].4, 32, 0, 0), [0, 0, 255]);
+        assert_eq!(rgb(&rects[0].4, 32, 31, 23), [0, 0, 255]);
+
+        // Clipping past bottom-right edge must not panic or touch pixels outside (120..=128, 120..=128).
+        let green_rgb: Vec<u8> = std::iter::repeat([0x00u8, 0xFF, 0x00])
+            .take(4 * 4)
+            .flatten()
+            .collect();
+        d.set_frame_rgb24_rect(120, 120, 20, 20, 4, 4, &green_rgb);
+        assert_eq!(d.get_pixel(119, 120), Some(0x112233));
+        assert_eq!(d.get_pixel(120, 119), Some(0x112233));
+        assert_eq!(d.get_pixel(120, 120), Some(0x00FF00));
+        assert_eq!(d.get_pixel(128, 128), Some(0x00FF00));
+        let blocks3 = d.commit_mirror_blocks();
+        assert_eq!(blocks3.len(), 1);
+        let (_, _, _, flags3, rects3) = decode_mirror(&blocks3[0]);
+        assert_eq!(flags3 & MIRROR_FLAG_FULL, 0);
+        assert_eq!(rects3.len(), 1);
+        assert_eq!((rects3[0].0, rects3[0].1, rects3[0].2, rects3[0].3), (119, 119, 9, 9));
     }
 }

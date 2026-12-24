@@ -2153,12 +2153,34 @@ local function build_sc(e)
     end
 
     -- ------------------------------------------------------------------
-    -- sc.player: built-in media player (video -> display, audio -> Speaker)
+    -- sc.player: built-in media player (video -> display, audio -> Speaker/PC/net)
     -- ------------------------------------------------------------------
+    local function player_int(v, name)
+        local n = _tonumber(v)
+        if n == nil or n ~= n or n == _math.huge or n == -_math.huge then
+            _error("sc.player.play: opts." .. name .. " must be an integer >= 1", 3)
+        end
+        local i = _math.floor(n)
+        if i ~= n or i < 1 then
+            _error("sc.player.play: opts." .. name .. " must be an integer >= 1", 3)
+        end
+        return i
+    end
+    local function player_finite(v)
+        local n = _tonumber(v)
+        if n == nil or n ~= n or n == _math.huge or n == -_math.huge then
+            return nil
+        end
+        return n
+    end
     sc.player = {
         -- play(urlOrVideoId[, { display = displayProxy, speaker = speakerProxy,
+        --                       x = 1, y = 1, w = width, h = height,
+        --                       volume = 0..1,
         --                       audio = "speaker" | "pc" | "net" | "both" | "none",
         --                       audioDelay = seconds }])
+        -- x, y (1-based) and w, h render video into a sub-rectangle of the
+        -- display so Lua UI can live around it (default: full display).
         -- audio = "net": local playback on this PC + stream to all clients over
         -- Steam P2P (each client plays it on its own sound card, volume fades
         -- with distance from the display). audioDelay shifts client audio
@@ -2168,10 +2190,30 @@ local function build_sc(e)
                 _error("sc.player.play(urlOrId[, opts]): url or video id expected", 2)
             end
             opts = opts or {}
+            if _type(opts) ~= "table" then
+                _error("sc.player.play: opts must be a table", 2)
+            end
             local disp = opts.display or sc.getDisplays()[1]
             if disp == nil then _error("sc.player.play: no display connected", 2) end
             local did = disp.getId()
-            local w, h = disp.getDimensions()
+            local dw, dh = disp.getDimensions()
+            local rx = 1
+            local ry = 1
+            if opts.x ~= nil then rx = player_int(opts.x, "x") end
+            if opts.y ~= nil then ry = player_int(opts.y, "y") end
+            if rx > dw or ry > dh then
+                _error("sc.player.play: opts.x/y out of display bounds", 2)
+            end
+            local rw = dw - rx + 1
+            local rh = dh - ry + 1
+            if opts.w ~= nil then rw = player_int(opts.w, "w") end
+            if opts.h ~= nil then rh = player_int(opts.h, "h") end
+            if rw < 1 or rw > 1024 or rh < 1 or rh > 1024 then
+                _error("sc.player.play: opts.w/h must be in 1..1024", 2)
+            end
+            if rx + rw - 1 > dw or ry + rh - 1 > dh then
+                _error("sc.player.play: video rect exceeds display bounds", 2)
+            end
             local spk = opts.speaker
             if spk == nil then spk = sc.getSpeakers()[1] end
             local sid = nil
@@ -2193,12 +2235,18 @@ local function build_sc(e)
             end
             local delay_ms = -1
             if opts.audioDelay ~= nil then
-                local d = tonumber(opts.audioDelay)
+                local d = player_finite(opts.audioDelay)
                 if d == nil then _error("sc.player.play: opts.audioDelay must be a number (seconds)", 2) end
-                delay_ms = math.floor(d * 1000 + 0.5)
+                delay_ms = _math.floor(d * 1000 + 0.5)
                 if delay_ms < 0 then delay_ms = -1 end
             end
-            local ok, res = _pcall(HOST.player_start, url, did, w, h, sid, audio, delay_ms)
+            if opts.volume ~= nil then
+                local v = player_finite(opts.volume)
+                if v == nil then _error("sc.player.play: opts.volume must be a number (0..1)", 2) end
+                if v < 0 then v = 0 elseif v > 1 then v = 1 end
+                if HOST.player_set_volume then _pcall(HOST.player_set_volume, v) end
+            end
+            local ok, res = _pcall(HOST.player_start, url, did, rx, ry, rw, rh, sid, audio, delay_ms)
             if ok then return res end
             return nil, _tostring(res)
         end,
@@ -2212,13 +2260,120 @@ local function build_sc(e)
             end
             return "unavailable"
         end,
+        -- pause(): pause playback (stops audio/video pipelines at current position).
+        pause = function()
+            if not HOST.player_pause then return nil, "unavailable" end
+            local ok, res = _pcall(HOST.player_pause, true)
+            if ok then return true end
+            return nil, _tostring(res)
+        end,
+        -- resume(): resume paused playback (replays from 0 if ended).
+        resume = function()
+            if not HOST.player_pause then return nil, "unavailable" end
+            local ok, res = _pcall(HOST.player_pause, false)
+            if ok then return true end
+            return nil, _tostring(res)
+        end,
+        -- togglePause(): toggle between paused and playing; returns new paused boolean.
+        togglePause = function()
+            if not HOST.player_pause or not HOST.player_pos then return nil, "unavailable" end
+            local okp, info = _pcall(HOST.player_pos)
+            local cur = (okp and _type(info) == "table" and info.paused == true)
+            local nxt = not cur
+            local ok, res = _pcall(HOST.player_pause, nxt)
+            if ok then return nxt end
+            return nil, _tostring(res)
+        end,
+        -- isPaused(): returns true when playback is currently paused.
+        isPaused = function()
+            if not HOST.player_pos then return false end
+            local ok, info = _pcall(HOST.player_pos)
+            if ok and _type(info) == "table" then return info.paused == true end
+            return false
+        end,
+        -- seek(seconds): jump to an absolute position (>= 0 seconds).
+        seek = function(seconds)
+            if not HOST.player_seek then return nil, "unavailable" end
+            local s = player_finite(seconds)
+            if s == nil then return nil, "seconds expected" end
+            if s < 0 then s = 0 end
+            local ms = _math.floor(s * 1000 + 0.5)
+            local ok, res = _pcall(HOST.player_seek, ms)
+            if ok then return true end
+            return nil, _tostring(res)
+        end,
+        -- seekBy(deltaSeconds): jump relative to the current position.
+        seekBy = function(deltaSeconds)
+            if not HOST.player_seek or not HOST.player_pos then return nil, "unavailable" end
+            local d = player_finite(deltaSeconds)
+            if d == nil then return nil, "deltaSeconds expected" end
+            local okp, info = _pcall(HOST.player_pos)
+            local cur_ms = (okp and _type(info) == "table" and _tonumber(info.pos)) or 0
+            local target_ms = _math.floor(cur_ms + d * 1000 + 0.5)
+            if target_ms < 0 then target_ms = 0 end
+            local ok, res = _pcall(HOST.player_seek, target_ms)
+            if ok then return true end
+            return nil, _tostring(res)
+        end,
+        -- setVolume(v): set session playback volume in 0..1 (multiplied by
+        -- distance attenuation in PC/MP audio).
+        setVolume = function(v)
+            if not HOST.player_set_volume then return nil, "unavailable" end
+            local n = player_finite(v)
+            if n == nil then return nil, "volume (0..1) expected" end
+            if n < 0 then n = 0 elseif n > 1 then n = 1 end
+            local ok, res = _pcall(HOST.player_set_volume, n)
+            if ok then return true end
+            return nil, _tostring(res)
+        end,
+        -- getVolume(): returns current session volume (0..1, default 1).
+        getVolume = function()
+            if not HOST.player_get_volume then return 1 end
+            local ok, v = _pcall(HOST.player_get_volume)
+            if ok and _type(v) == "number" then return v end
+            return 1
+        end,
+        -- getPosition(): returns current playback position in seconds.
+        getPosition = function()
+            if not HOST.player_pos then return 0 end
+            local ok, info = _pcall(HOST.player_pos)
+            if ok and _type(info) == "table" then
+                return (_tonumber(info.pos) or 0) / 1000
+            end
+            return 0
+        end,
+        -- getDuration(): returns total media duration in seconds (0 if unknown).
+        getDuration = function()
+            if not HOST.player_pos then return 0 end
+            local ok, info = _pcall(HOST.player_pos)
+            if ok and _type(info) == "table" then
+                return (_tonumber(info.dur) or 0) / 1000
+            end
+            return 0
+        end,
+        -- getState(): returns { status = str, pos = sec, dur = sec, paused = bool }.
+        getState = function()
+            if not HOST.player_pos then
+                return { status = "unavailable", pos = 0, dur = 0, paused = false }
+            end
+            local ok, info = _pcall(HOST.player_pos)
+            if ok and _type(info) == "table" then
+                return {
+                    status = _tostring(info.status or "idle"),
+                    pos = (_tonumber(info.pos) or 0) / 1000,
+                    dur = (_tonumber(info.dur) or 0) / 1000,
+                    paused = info.paused == true,
+                }
+            end
+            return { status = "unavailable", pos = 0, dur = 0, paused = false }
+        end,
         -- setAudioDelay(seconds): shift client audio later while playing
         -- (negative = back to automatic).
         setAudioDelay = function(seconds)
             if not HOST.player_set_delay then return nil, "unavailable" end
-            local d = tonumber(seconds)
+            local d = player_finite(seconds)
             if d == nil then return nil, "seconds expected" end
-            local ms = math.floor(d * 1000 + 0.5)
+            local ms = _math.floor(d * 1000 + 0.5)
             if ms < 0 then ms = -1 end
             local ok, res = _pcall(HOST.player_set_delay, ms)
             if ok then return true end

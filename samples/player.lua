@@ -4,15 +4,23 @@
 -- media engine supports (YouTube id/url, direct https video URL, local file).
 --
 -- Host media engine: yt-dlp + ffmpeg (auto-downloaded once by scx-host),
--- video is written to the Display at its native resolution (30 fps, letterbox),
--- audio is approximated through the Speaker component.
+-- video is written into the full Display or a sub-rectangle (30 fps, letterbox),
+-- audio supports speaker / pc / net (Steam P2P MP) / both / none.
 --
 -- Module API (returned table):
 --   Player.play(source[, opts])   opts = { display=, speaker=,
+--       x=1, y=1, w=dispW, h=dispH, volume=0..1,
 --       audio="speaker"|"pc"|"net"|"both"|"none", audioDelay=seconds, onEnd=fn(status) }
+--       x, y (1-based) and w, h render video into a sub-rectangle of the display
+--       so Lua UI can live around it.
 --       audio="net": real sound on this PC + streamed to all clients in MP
---       (Steam P2P), fading with distance from the display.
+--       (Steam P2P), fading with distance from the display and scaled by volume.
 --   Player.stop()
+--   Player.pause() / Player.resume() / Player.togglePause() / Player.isPaused()
+--   Player.seek(seconds) / Player.seekBy(deltaSeconds)
+--   Player.setVolume(v) / Player.getVolume()
+--   Player.getPosition() / Player.getDuration() / Player.getState()
+--   Player.setAudioDelay(seconds)
 --   Player.status()               host status string
 --   Player.isPlaying()            status == "playing"
 --   Player.isBusy()               loading/buffering/playing
@@ -54,7 +62,15 @@ function Player.play(source, opts)
   if speaker == nil then speaker = sc.getSpeakers()[1] end
   if not sc.player then return nil, "sc.player is not available (update scx-host)" end
   local call_ok, ok, err = pcall(sc.player.play, source, {
-    display = display, speaker = speaker, audio = opts.audio, audioDelay = opts.audioDelay,
+    display = display,
+    speaker = speaker,
+    x = opts.x,
+    y = opts.y,
+    w = opts.w,
+    h = opts.h,
+    volume = opts.volume,
+    audio = opts.audio,
+    audioDelay = opts.audioDelay,
   })
   if not call_ok then return nil, tostring(ok) end
   if not ok then return nil, err end
@@ -71,6 +87,66 @@ function Player.stop()
   state.active = false
   state.last_status = "stopped"
   if sc.player then sc.player.stop() end
+end
+
+function Player.pause()
+  if sc.player and sc.player.pause then return sc.player.pause() end
+  return nil, "unavailable"
+end
+
+function Player.resume()
+  if sc.player and sc.player.resume then return sc.player.resume() end
+  return nil, "unavailable"
+end
+
+function Player.togglePause()
+  if sc.player and sc.player.togglePause then return sc.player.togglePause() end
+  return nil, "unavailable"
+end
+
+function Player.isPaused()
+  if sc.player and sc.player.isPaused then return sc.player.isPaused() end
+  return false
+end
+
+function Player.seek(seconds)
+  if sc.player and sc.player.seek then return sc.player.seek(seconds) end
+  return nil, "unavailable"
+end
+
+function Player.seekBy(deltaSeconds)
+  if sc.player and sc.player.seekBy then return sc.player.seekBy(deltaSeconds) end
+  return nil, "unavailable"
+end
+
+function Player.setVolume(v)
+  if sc.player and sc.player.setVolume then return sc.player.setVolume(v) end
+  return nil, "unavailable"
+end
+
+function Player.getVolume()
+  if sc.player and sc.player.getVolume then return sc.player.getVolume() end
+  return 1
+end
+
+function Player.getPosition()
+  if sc.player and sc.player.getPosition then return sc.player.getPosition() end
+  return 0
+end
+
+function Player.getDuration()
+  if sc.player and sc.player.getDuration then return sc.player.getDuration() end
+  return 0
+end
+
+function Player.getState()
+  if sc.player and sc.player.getState then return sc.player.getState() end
+  return { status = "unavailable", pos = 0, dur = 0, paused = false }
+end
+
+function Player.setAudioDelay(seconds)
+  if sc.player and sc.player.setAudioDelay then return sc.player.setAudioDelay(seconds) end
+  return nil, "unavailable"
 end
 
 function Player.status()

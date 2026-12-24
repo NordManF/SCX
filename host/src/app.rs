@@ -203,9 +203,9 @@ impl App {
             "player_net" => {
                 let cid = p.get("cid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 match crate::media::net_info(cid) {
-                    Some((display, delay_ms)) => self.send_simple(
+                    Some((display, delay_ms, volume)) => self.send_simple(
                         &id,
-                        json!({"ok":true,"active":true,"display":display,"delayMs":delay_ms}),
+                        json!({"ok":true,"active":true,"display":display,"delayMs":delay_ms,"volume":volume}),
                     ),
                     None => self.send_simple(&id, json!({"ok":true,"active":false})),
                 }

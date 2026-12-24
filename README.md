@@ -99,39 +99,52 @@ localId мода, старые миры, существующие скрипты
     в Rust-хосте и блит с масштабированием (тело `sc.http.get` бинарно-безопасно);
   - `sc.openUrl(url)` — открыть http(s)-ссылку в системном браузере на ПК,
     где запущен `scx-host` (ShellExecuteW);
-  - `sc.player.play(urlOrId[, {display=..., speaker=..., audio=..., audioDelay=...}])` /
-    `sc.player.stop()` / `sc.player.status()` / `sc.player.setAudioDelay(sec)` —
+  - `sc.player.play(urlOrId[, {display=..., speaker=..., x=1, y=1, w=..., h=..., volume=0..1, audio=..., audioDelay=...}])` /
+    `sc.player.stop()` / `sc.player.status()` / `sc.player.setAudioDelay(sec)` /
+    `sc.player.pause()` / `sc.player.resume()` / `sc.player.togglePause()` /
+    `sc.player.isPaused()` / `sc.player.seek(sec)` / `sc.player.seekBy(dsec)` /
+    `sc.player.setVolume(0..1)` / `sc.player.getVolume()` /
+    `sc.player.getPosition()` / `sc.player.getDuration()` / `sc.player.getState()` —
     встроенный медиаплеер: видео декодируется в хосте (`yt-dlp` + `ffmpeg`,
-    первый запуск сам скачивает их в `%LOCALAPPDATA%\SCX\bin`) и выводится прямо
-    на дисплей в его нативном разрешении с 30 fps (letterbox). Режимы
-    `opts.audio`:
+    первый запуск сам скачивает их в `%LOCALAPPDATA%\SCX\bin`) и выводится на
+    весь дисплей или в заданный прямоугольник `x, y, w, h` (1-based, 30 fps,
+    letterbox), чтобы Lua-UI жил вокруг видео. Режимы `opts.audio`:
     - `"speaker"` (по умолчанию) — через игровой `Speaker` (позиционный
       3D-эффект от колонки, слышно всем в мире): аудио-поток анализируется
       (тон, громкость, ритм) и синтезируется нотами `AUDIO0..9`;
     - `"net"` — **реальный звук** (Opus 128 кбит/с): слышно на ПК, где работает
       `scx-host` (хост мира), а в мультиплеере — **у всех игроков** через
       Steam P2P (каждый клиент играет поток на своей звуковой карте, NAT
-      обходится relay Steam, ввод IP/портов не нужен). Громкость затухает с
-      расстоянием от дисплея-источника: 1.0 ближе 3 м → 0 дальше 32 м.
+      обходится relay Steam, ввод IP/портов не нужен). Громкость = `volume`
+      сессии × затухание с расстоянием от дисплея-источника (1.0 ближе 3 м → 0
+      дальше 32 м); в MP `volume` передаётся клиентам автоматически, а
+      перемотка/пауза шлют перезапуск потока (`PKT_RESTART`).
       `opts.audioDelay` (секунды) сдвигает звук у клиентов позже для синхрона
       с видео (по умолчанию авто: по задержке игровой сети и Steam P2P,
       подстраивается на лету через `sc.player.setAudioDelay(sec)`);
     - `"pc"` — реальный звук только на ПК-хоста (без раздачи клиентам, с тем же
-      затуханием по расстоянию от дисплея);
+      `volume` и затуханием по расстоянию от дисплея);
     - `"both"` — `pc` + `speaker`, `"none"` — без звука.
 - **YouTube-библиотека** [`samples/yt.lua`](samples/yt.lua) для будущего
   браузера SC-OS: `yt.search(query, cb)` (парсинг `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG-обложка), `yt.extractId(url)`,
   `yt.drawCard(...)`, `yt.watch(id, opts)` — воспроизведение ВНУТРИ дисплея
-  через `sc.player` (e/Enter в демо; q — стоп; `opts.audio` = `"speaker"`,
-  `"net"`, `"pc"`, `"both"`, `"none"`), `yt.play(id)` — открыть в системном
-  браузере через `sc.openUrl`. Демо-страница:
-  [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` поиск, `w/s` выбор,
-  `e`/Enter — встроенный плеер (звук `audio="net"`: реальный на ПК и у
-  всех игроков в MP, затухает с расстоянием), `b` — браузер, `r` — обновить,
-  `m` — режим звука (`net`/`pc`/`speaker`/`both`/`none`), во время ролика
-  `[`/`]` — сдвиг задержки звука у клиентов на ∓0.1 с, `a` — авто, `q` — стоп.
+  (или прямоугольника `x, y, w, h`) через `sc.player`, `yt.play(id)` — открыть
+  в системном браузере через `sc.openUrl`. Демо-страница:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua): стартует с официальной
+  страницы `https://www.youtube.com/` (с fallback на `trending now`, если
+  лента пустая для HTTP-клиента), а при открытии ролика показывает watch-страницу
+  как на YouTube (16:9 плеер слева, заголовок/канал/прогресс-бар/кнопки под
+  ним, рекомендации справа или ниже на узких экранах; частичная перерисовка
+  только вокруг области видео). Управление с клавиатуры: на главной `0/h` —
+  главная, `1–4` — поиск, `w/s`/стрелки — выбор, `e`/Enter — открыть,
+  `o/b` — браузер, `r` — обновить, `m` — режим звука; на watch-странице
+  Space/`k` — пауза/продолжить, `←/→` (`j/l`) — перемотка ∓5 с, `↑/↓` (`-/+`) —
+  громкость ±10%, `n/p` — след./пред. видео, `b`/Esc/BackSpace — назад,
+  `q` — стоп, `m` — режим звука, `[`/`]` — задержка ∓0.1 с, `a` — авто.
+  Поддерживается и тач: карточки, чипсы фильтров, тап по видео (пауза),
+  прогресс-бар (seek), кнопки и рекомендации.
   Плеер останавливается при выключении питания/сбросе/закрытии компьютера.
 
 - **Отдельные библиотеки для SC-OS** (независимы, можно включать по одной):
@@ -323,11 +336,16 @@ files are restored from the backup, SCX files are removed).
     Rust host with scaled blit (`sc.http.get` bodies are binary-safe);
   - `sc.openUrl(url)` — open an http(s) URL in the system default browser on the
     PC running `scx-host` (ShellExecuteW);
-  - `sc.player.play(urlOrId[, {display=..., speaker=..., audio=..., audioDelay=...}])` /
-    `sc.player.stop()` / `sc.player.status()` / `sc.player.setAudioDelay(sec)` —
+  - `sc.player.play(urlOrId[, {display=..., speaker=..., x=1, y=1, w=..., h=..., volume=0..1, audio=..., audioDelay=...}])` /
+    `sc.player.stop()` / `sc.player.status()` / `sc.player.setAudioDelay(sec)` /
+    `sc.player.pause()` / `sc.player.resume()` / `sc.player.togglePause()` /
+    `sc.player.isPaused()` / `sc.player.seek(sec)` / `sc.player.seekBy(dsec)` /
+    `sc.player.setVolume(0..1)` / `sc.player.getVolume()` /
+    `sc.player.getPosition()` / `sc.player.getDuration()` / `sc.player.getState()` —
     built-in media player: video is decoded on the host (`yt-dlp` + `ffmpeg`,
     downloaded automatically on first use into `%LOCALAPPDATA%\SCX\bin`) and
-    written to the display at its native resolution at 30 fps (letterboxed).
+    written to the full display or a 1-based sub-rectangle `x, y, w, h` at
+    30 fps (letterboxed) so Lua UI can live around the video.
     `opts.audio` modes:
     - `"speaker"` (default) — through the in-game `Speaker` (positional 3D
       effect from the speaker, heard by everyone in the world): the audio stream
@@ -336,27 +354,34 @@ files are restored from the backup, SCX files are removed).
     - `"net"` — **real audio** (Opus 128 kbps): heard on the PC running
       `scx-host` (the world host), and in multiplayer — **by every player** via
       Steam P2P (each client plays the stream on its own sound card; Steam
-      relay handles NAT; no IP/port setup). Volume fades with distance from the
-      display (source): 1.0 within 3 m → 0 beyond 32 m. `opts.audioDelay`
-      (seconds) shifts client audio later for A/V sync (default automatic from
-      game-network and Steam P2P latency; adjustable live via
-      `sc.player.setAudioDelay(sec)`);
+      relay handles NAT; no IP/port setup). Effective volume is session `volume`
+      × distance attenuation from the display (1.0 within 3 m → 0 beyond 32 m);
+      in MP `volume` is synced to clients automatically, and seek/pause signal a
+      stream restart (`PKT_RESTART`). `opts.audioDelay` (seconds) shifts client
+      audio later for A/V sync (default automatic from game-network and Steam
+      P2P latency; adjustable live via `sc.player.setAudioDelay(sec)`);
     - `"pc"` — real audio on the host PC only (no client streaming, same
-      distance fade from the display);
+      `volume` and distance fade from the display);
     - `"both"` — `pc` + `speaker`, `"none"` — silent.
 - **YouTube library** [`samples/yt.lua`](samples/yt.lua) for the upcoming SC-OS
   browser: `yt.search(query, cb)` (parses `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG cover), `yt.extractId(url)`,
-  `yt.drawCard(...)`, `yt.watch(id, opts)` — plays inside the display via
-  `sc.player` (`e`/Enter in the demo, `q` stops; `opts.audio` = `"speaker"`,
-  `"net"`, `"pc"`, `"both"`, `"none"`), `yt.play(id)` — opens in the system browser
-  via `sc.openUrl`. Demo page:
-  [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` search, `w/s` select,
-  `e`/Enter — built-in player (`audio="net"`: real sound on the host PC and
-  for every player in MP, fading with distance), `b` — browser, `r` — reload,
-  `m` — audio mode (`net`/`pc`/`speaker`/`both`/`none`); while playing `[`/`]`
-  shift client audio delay by ∓0.1 s, `a` — auto, `q` — stop.
+  `yt.drawCard(...)`, `yt.watch(id, opts)` — plays inside the display (or a
+  sub-rectangle `x, y, w, h`) via `sc.player`, `yt.play(id)` — opens in the
+  system browser via `sc.openUrl`. Demo page:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua): loads the official
+  `https://www.youtube.com/` page on startup (falling back to `trending now`
+  when YouTube returns an empty feed nudge to HTTP clients), and renders a
+  YouTube-style watch page when opening a video (16:9 player on the left,
+  title/channel/progress bar/controls underneath, recommendations on the right
+  or below on narrow displays; partial redraws outside the video rectangle).
+  Keyboard: Home `0/h` home, `1–4` search presets, `w/s`/arrows select,
+  `e`/Enter watch, `o/b` browser, `r` reload, `m` audio mode; Watch Space/`k`
+  pause/resume, `←/→` (`j/l`) seek ∓5 s, `↑/↓` (`-/+`) volume ±10%, `n/p`
+  next/prev video, `b`/Esc/BackSpace back, `q` stop, `m` audio mode, `[`/`]`
+  client audio delay ∓0.1 s, `a` auto. Touch supports cards, filter chips,
+  tap-video pause, progress-bar seek, control buttons and recommendations.
   Playback stops on computer power loss/reset/close.
 
 - **Standalone libraries for SC-OS** (independent, include only what you need):

@@ -695,6 +695,7 @@ const PKT_HELLO: u8 = 1;
 const PKT_HELLO_ACK: u8 = 2;
 const PKT_AUDIO: u8 = 3;
 const PKT_BYE: u8 = 4;
+const PKT_RESTART: u8 = 5;
 const P2P_RELIABLE: i32 = 2;
 const PEER_TIMEOUT_MS: u64 = 7000;
 const MAX_FRAG: usize = 800;
@@ -805,6 +806,7 @@ struct AudioState {
     host_parse_buf: Vec<u8>,
     host_pages_seen: u32,
     host_chunks_emitted: u64,
+    host_restart_pending: bool,
     host_tx: VecDeque<Vec<u8>>,
     host_tx_ok: u64,
     host_tx_err: u64,
@@ -812,10 +814,11 @@ struct AudioState {
     // client side
     client_active: bool,
     client_needs_cleanup: bool,
-    client_pending_join: Option<(u64, u32, i64)>,
+    client_pending_join: Option<(u64, u32, i64, f32)>,
     client_host: u64,
     client_cid: u32,
     client_delay_manual: i64,
+    client_volume: f32,
     client_got_ack: bool,
     client_hello_sent: u64,
     client_last_hello: u64,
@@ -827,6 +830,7 @@ struct AudioState {
     audio_sock: Option<usize>,
     audio_sock_next_try: u64,
     delay_sent: i32,
+    volume_sent: f32,
     pending_gain: Option<f32>,
     gain_sent: f32,
     last_err: String,
@@ -844,6 +848,7 @@ impl AudioState {
             host_parse_buf: Vec::new(),
             host_pages_seen: 0,
             host_chunks_emitted: 0,
+            host_restart_pending: false,
             host_tx: VecDeque::new(),
             host_tx_ok: 0,
             host_tx_err: 0,
@@ -854,6 +859,7 @@ impl AudioState {
             client_host: 0,
             client_cid: 0,
             client_delay_manual: -1,
+            client_volume: 1.0,
             client_got_ack: false,
             client_hello_sent: 0,
             client_last_hello: 0,
@@ -865,6 +871,7 @@ impl AudioState {
             audio_sock: None,
             audio_sock_next_try: 0,
             delay_sent: -9999,
+            volume_sent: -1.0,
             pending_gain: None,
             gain_sent: 1.0,
             last_err: String::new(),
@@ -963,10 +970,11 @@ fn client_effective_delay(st: &AudioState) -> i32 {
     120
 }
 
-unsafe fn client_begin(st: &mut AudioState, host: u64, cid: u32, delay: i64) {
+unsafe fn client_begin(st: &mut AudioState, host: u64, cid: u32, delay: i64, vol: f32) {
     st.client_host = host;
     st.client_cid = cid;
     st.client_delay_manual = delay;
+    st.client_volume = vol;
     st.client_got_ack = false;
     st.client_rtt_ms = 0;
     st.client_hello_sent = 0;
@@ -975,6 +983,7 @@ unsafe fn client_begin(st: &mut AudioState, host: u64, cid: u32, delay: i64) {
     st.client_accepted = false;
     st.client_rx_bytes = 0;
     st.delay_sent = -9999;
+    st.volume_sent = -1.0;
     st.gain_sent = 1.0;
     st.audio_sock_next_try = 0;
     st.client_active = true;
@@ -1007,9 +1016,10 @@ unsafe fn client_audio_write(st: &mut AudioState, now: u64, data: &[u8]) {
             return;
         }
         let delay = client_effective_delay(st);
+        let vol = st.client_volume.clamp(0.0, 1.0);
         let open = format!(
-            "{{\"t\":\"audio_net_open\",\"cid\":{},\"delayMs\":{}}}",
-            st.client_cid, delay
+            "{{\"t\":\"audio_net_open\",\"cid\":{},\"delayMs\":{},\"volume\":{:.3}}}",
+            st.client_cid, delay, vol
         );
         if !write_audio_frame(s, FRAME_JSON_WIRE, open.as_bytes()) {
             closesocket(s);
@@ -1018,10 +1028,11 @@ unsafe fn client_audio_write(st: &mut AudioState, now: u64, data: &[u8]) {
         }
         st.audio_sock = Some(s);
         st.delay_sent = delay;
+        st.volume_sent = vol;
         st.gain_sent = 1.0;
         dbg(&format!(
-            "audio client: connected to local host (delayMs={})",
-            delay
+            "audio client: connected to local host (delayMs={} vol={:.2})",
+            delay, vol
         ));
     }
     let s = match st.audio_sock {
@@ -1046,6 +1057,13 @@ unsafe fn client_flush_control(st: &mut AudioState) {
         let msg = format!("{{\"t\":\"audio_delay\",\"ms\":{}}}", delay);
         if write_audio_frame(s, FRAME_JSON_WIRE, msg.as_bytes()) {
             st.delay_sent = delay;
+        }
+    }
+    let vol = st.client_volume.clamp(0.0, 1.0);
+    if (vol - st.volume_sent).abs() > 0.004 {
+        let msg = format!("{{\"t\":\"audio_volume\",\"v\":{:.3}}}", vol);
+        if write_audio_frame(s, FRAME_JSON_WIRE, msg.as_bytes()) {
+            st.volume_sent = vol;
         }
     }
     if let Some(g) = st.pending_gain.take() {
@@ -1156,6 +1174,27 @@ unsafe fn audio_worker() {
                 let _ = (f.close_p2p)(f.net, k);
                 dbg(&format!("audio host: peer timeout {}", k));
             }
+            // --- notify peers before fanning out a restarted stream ---
+            if st.host_restart_pending {
+                st.host_restart_pending = false;
+                let peers: Vec<u64> = st.peers.keys().copied().collect();
+                let pkt = [PKT_RESTART];
+                for &peer in &peers {
+                    let ok = (f.send_p2p)(
+                        f.net,
+                        peer,
+                        pkt.as_ptr(),
+                        1,
+                        P2P_RELIABLE,
+                        AUDIO_CH,
+                    ) != 0;
+                    if ok {
+                        st.host_tx_ok += 1;
+                    } else {
+                        st.host_tx_err += 1;
+                    }
+                }
+            }
             // --- fan out queued audio chunks ---
             let chunks: Vec<Vec<u8>> = st.host_tx.drain(..).collect();
             if !chunks.is_empty() {
@@ -1203,6 +1242,7 @@ unsafe fn audio_worker() {
             st.host_parse_buf.clear();
             st.host_pages_seen = 0;
             st.host_chunks_emitted = 0;
+            st.host_restart_pending = false;
             st.host_dirty = false;
             dbg("audio host: stopped");
         }
@@ -1269,6 +1309,17 @@ unsafe fn audio_worker() {
                         st.client_got_ack = true;
                         dbg(&format!("audio client: hello_ack rtt={}ms", rtt));
                     }
+                } else if kind == PKT_RESTART {
+                    st.client_audio_seen = false;
+                    if let Some(s) = st.audio_sock {
+                        let msg = b"{\"t\":\"audio_net_restart\"}";
+                        if !write_audio_frame(s, FRAME_JSON_WIRE, msg) {
+                            closesocket(s);
+                            st.audio_sock = None;
+                            st.audio_sock_next_try = now + 300;
+                        }
+                    }
+                    dbg("audio client: stream restart");
                 } else if kind == PKT_AUDIO {
                     if !st.client_audio_seen {
                         st.client_audio_seen = true;
@@ -1309,8 +1360,8 @@ unsafe fn audio_worker() {
             st.client_rx_bytes = 0;
             st.client_needs_cleanup = false;
             dbg("audio client: stopped");
-            if let Some((host, cid, delay)) = st.client_pending_join.take() {
-                client_begin(st, host, cid, delay);
+            if let Some((host, cid, delay, vol)) = st.client_pending_join.take() {
+                client_begin(st, host, cid, delay, vol);
             }
         }
     }
@@ -1321,6 +1372,25 @@ unsafe fn audio_worker() {
 unsafe fn audio_host_chunk(payload: Vec<u8>) {
     let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
     let st: &mut AudioState = &mut guard;
+    // Detect a new logical Ogg stream (BOS page after seek or pause/resume).
+    if st.host_hdr_ready
+        && payload.len() >= 6
+        && &payload[0..4] == b"OggS"
+        && (payload[5] & 2) != 0
+    {
+        st.host_hdr.clear();
+        st.host_parse_buf.clear();
+        st.host_tx.clear();
+        st.host_pages_seen = 0;
+        st.host_hdr_ready = false;
+        st.host_chunks_emitted = 0;
+        for p in st.peers.values_mut() {
+            p.needs_hdr = false;
+        }
+        if st.host_mode {
+            st.host_restart_pending = true;
+        }
+    }
     // Capture the Ogg headers (OpusHead + OpusTags pages) from stream start.
     if !st.host_hdr_ready {
         st.host_parse_buf.extend_from_slice(&payload);
@@ -1402,6 +1472,7 @@ unsafe extern "C" fn lua_scx_audio_host(L: *mut c_void) -> i32 {
                 st.host_mode = true;
                 st.host_dirty = false;
                 st.host_tx.clear();
+                st.host_restart_pending = false;
                 st.host_chunks_emitted = if st.host_hdr_ready { 1 } else { 0 };
                 for p in st.peers.values_mut() {
                     p.needs_hdr = false;
@@ -1430,6 +1501,16 @@ unsafe extern "C" fn lua_scx_audio_net_join(L: *mut c_void) -> i32 {
     };
     let cid = (api.tointeger)(L, 2) as u32;
     let delay = (api.tointeger)(L, 3) as i64;
+    let vol: f32 = if (api.lua_type)(L, 4) == 3 {
+        let v = (api.tonumber)(L, 4);
+        if v.is_finite() {
+            v.clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
     ensure_audio_worker();
     {
         let mut guard = audio_state().lock().unwrap_or_else(|p| p.into_inner());
@@ -1437,17 +1518,18 @@ unsafe extern "C" fn lua_scx_audio_net_join(L: *mut c_void) -> i32 {
         if st.client_active && st.client_host == host {
             st.client_delay_manual = delay;
             st.client_cid = cid;
+            st.client_volume = vol;
         } else if st.client_active || st.client_needs_cleanup {
-            st.client_pending_join = Some((host, cid, delay));
+            st.client_pending_join = Some((host, cid, delay, vol));
             if st.client_active {
                 st.client_active = false;
                 st.client_needs_cleanup = true;
             }
         } else {
-            client_begin(st, host, cid, delay);
+            client_begin(st, host, cid, delay, vol);
             dbg(&format!(
-                "audio client: joining host {} cid={} delay={}",
-                host, cid, delay
+                "audio client: joining host {} cid={} delay={} vol={:.2}",
+                host, cid, delay, vol
             ));
         }
     }

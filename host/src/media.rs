@@ -38,10 +38,20 @@ struct Shared {
     notes: Mutex<Vec<(f64, u32, u32)>>,
     stop: Arc<AtomicBool>,
     seq: AtomicU64,
+    paused: AtomicBool,
+    seek_req: AtomicI64,
+    pos_ms: AtomicU64,
+    dur_ms: AtomicU64,
+    volume: Arc<AtomicU32>,
+    ready: AtomicBool,
+    pipe_gen: AtomicU64,
+    pipe_stop: Mutex<Arc<AtomicBool>>,
 }
 
 struct Session {
     display_id: u32,
+    x: u32,
+    y: u32,
     speaker_id: Option<u32>,
     shared: Arc<Shared>,
     last_seq: u64,
@@ -50,6 +60,17 @@ struct Session {
     net: bool,
     /// Manual audio delay in ms (-1 = auto) for client playback.
     delay_ms: Arc<AtomicI64>,
+}
+
+static VOLUMES: OnceLock<Mutex<HashMap<u32, f32>>> = OnceLock::new();
+
+fn volumes() -> &'static Mutex<HashMap<u32, f32>> {
+    VOLUMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn saved_volume(cid: u32) -> f32 {
+    let map = volumes().lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&cid).copied().unwrap_or(1.0)
 }
 
 /// Playback gain for PC / net audio (distance attenuation from the source
@@ -89,7 +110,8 @@ pub fn take_net_tx() -> Vec<Vec<u8>> {
 }
 
 pub struct Pumped {
-    pub frame: Option<(u32, u32, u32, Vec<u8>)>,
+    /// (display_id, x, y, w, h, rgb) where x, y are 1-based destination coords.
+    pub frame: Option<(u32, u32, u32, u32, u32, Vec<u8>)>,
     /// (speaker_id, pitch 0..1, note index 0..9, duration ticks)
     pub notes: Vec<(u32, f64, u32, u32)>,
 }
@@ -197,6 +219,32 @@ fn register_child(sh: &Shared, children: &Mutex<Vec<Child>>, mut child: Child) -
     }
     c.push(child);
     true
+}
+
+fn register_pipe_child(
+    sh: &Shared,
+    children: &Mutex<Vec<Child>>,
+    my_gen: u64,
+    mut child: Child,
+) -> bool {
+    let mut c = children.lock().unwrap_or_else(|p| p.into_inner());
+    if sh.stop.load(Ordering::SeqCst) || sh.pipe_gen.load(Ordering::SeqCst) != my_gen {
+        drop(c);
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    c.push(child);
+    true
+}
+
+fn interrupt_pipeline(sh: &Shared, children: &Mutex<Vec<Child>>) {
+    sh.pipe_gen.fetch_add(1, Ordering::SeqCst);
+    {
+        let ps = sh.pipe_stop.lock().unwrap_or_else(|p| p.into_inner());
+        ps.store(true, Ordering::SeqCst);
+    }
+    kill_all_children(children);
 }
 
 fn kill_all_children(children: &Mutex<Vec<Child>>) {
@@ -404,7 +452,7 @@ pub fn start(
     h: u32,
     speaker_id: Option<u32>,
 ) -> Result<String, String> {
-    start_with_audio(cid, url, display_id, w, h, speaker_id, "speaker", -1)
+    start_with_audio(cid, url, display_id, 1, 1, w, h, speaker_id, "speaker", -1)
 }
 
 /// audio_mode: "pc" (real audio via Windows waveOut on this PC),
@@ -412,10 +460,14 @@ pub fn start(
 /// "net" (host: real audio locally + stream to clients over Steam P2P),
 /// "both" (pc + speaker), "none".
 /// audio_delay_ms: client audio playback delay in ms (-1 = automatic).
+/// x, y: 1-based destination origin on display (0 is normalized to 1).
+#[allow(clippy::too_many_arguments)]
 pub fn start_with_audio(
     cid: u32,
     url: String,
     display_id: u32,
+    x: u32,
+    y: u32,
     w: u32,
     h: u32,
     speaker_id: Option<u32>,
@@ -425,6 +477,8 @@ pub fn start_with_audio(
     if w == 0 || h == 0 || w > 1024 || h > 1024 {
         return Err("bad display size".into());
     }
+    let rx = x.max(1);
+    let ry = y.max(1);
     stop(cid);
     let has_speaker = speaker_id.is_some();
     let audio_mode = match audio_mode {
@@ -433,12 +487,21 @@ pub fn start_with_audio(
     };
     let is_net = audio_mode == "net";
     let delay_ms = Arc::new(AtomicI64::new(audio_delay_ms));
+    let vol0 = saved_volume(cid);
     let shared = Arc::new(Shared {
         state: Mutex::new("starting".into()),
         latest: Mutex::new(None),
         notes: Mutex::new(Vec::new()),
         stop: Arc::new(AtomicBool::new(false)),
         seq: AtomicU64::new(0),
+        paused: AtomicBool::new(false),
+        seek_req: AtomicI64::new(-1),
+        pos_ms: AtomicU64::new(0),
+        dur_ms: AtomicU64::new(0),
+        volume: Arc::new(AtomicU32::new(vol0.to_bits())),
+        ready: AtomicBool::new(false),
+        pipe_gen: AtomicU64::new(0),
+        pipe_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
     });
     let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
     {
@@ -450,6 +513,8 @@ pub fn start_with_audio(
             cid,
             Session {
                 display_id,
+                x: rx,
+                y: ry,
                 speaker_id,
                 shared: shared.clone(),
                 last_seq: 0,
@@ -469,6 +534,11 @@ pub fn start_with_audio(
                 set_state(&sh, format!("error: {}", e));
             }
         }
+        sh.pipe_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let ps = sh.pipe_stop.lock().unwrap_or_else(|p| p.into_inner());
+            ps.store(true, Ordering::SeqCst);
+        }
         kill_all_children(&ch);
     });
     Ok("starting".into())
@@ -482,6 +552,11 @@ pub fn stop(cid: u32) {
         };
         map.get(&cid).map(|s| {
             s.shared.stop.store(true, Ordering::SeqCst);
+            s.shared.pipe_gen.fetch_add(1, Ordering::SeqCst);
+            {
+                let ps = s.shared.pipe_stop.lock().unwrap_or_else(|p| p.into_inner());
+                ps.store(true, Ordering::SeqCst);
+            }
             set_state(&s.shared, "stopped");
             s.children.clone()
         })
@@ -505,9 +580,108 @@ pub fn status(cid: u32) -> String {
     }
 }
 
+pub fn set_paused(cid: u32, paused: bool) {
+    let interrupt = {
+        let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(s) = map.get(&cid) else {
+            return;
+        };
+        if s.shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let cur_state = s
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if !paused && cur_state == "ended" {
+            s.shared.paused.store(false, Ordering::SeqCst);
+            s.shared.seek_req.store(0, Ordering::SeqCst);
+            None
+        } else {
+            let was = s.shared.paused.swap(paused, Ordering::SeqCst);
+            if paused && !was && s.shared.ready.load(Ordering::SeqCst) {
+                Some((s.shared.clone(), s.children.clone()))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((sh, ch)) = interrupt {
+        interrupt_pipeline(&sh, &ch);
+    }
+}
+
+pub fn seek_ms(cid: u32, ms: u64) {
+    let interrupt = {
+        let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(s) = map.get(&cid) else {
+            return;
+        };
+        if s.shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let dur = s.shared.dur_ms.load(Ordering::Relaxed);
+        let target = if dur > 0 { ms.min(dur) } else { ms };
+        s.shared.seek_req.store(target.min(i64::MAX as u64) as i64, Ordering::SeqCst);
+        s.shared.pos_ms.store(target, Ordering::Relaxed);
+        if s.shared.ready.load(Ordering::SeqCst) {
+            Some((s.shared.clone(), s.children.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((sh, ch)) = interrupt {
+        interrupt_pipeline(&sh, &ch);
+    }
+}
+
+pub fn set_volume(cid: u32, v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+    {
+        let mut vm = volumes().lock().unwrap_or_else(|p| p.into_inner());
+        vm.insert(cid, v);
+    }
+    let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = map.get(&cid) {
+        s.shared.volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub fn get_volume(cid: u32) -> f32 {
+    let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = map.get(&cid) {
+        return f32::from_bits(s.shared.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    }
+    drop(map);
+    saved_volume(cid)
+}
+
+pub fn get_pos_ms(cid: u32) -> u64 {
+    let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&cid)
+        .map(|s| s.shared.pos_ms.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+pub fn get_dur_ms(cid: u32) -> u64 {
+    let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&cid)
+        .map(|s| s.shared.dur_ms.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+pub fn is_paused(cid: u32) -> bool {
+    let map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&cid)
+        .map(|s| s.shared.paused.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
 /// Info about an active network-audio session for `cid`:
-/// Some((display_id, manual delay ms or -1 for auto)).
-pub fn net_info(cid: u32) -> Option<(u32, i64)> {
+/// Some((display_id, manual delay ms or -1 for auto, session volume 0..1)).
+pub fn net_info(cid: u32) -> Option<(u32, i64, f32)> {
     let map = match sessions().lock() {
         Ok(m) => m,
         Err(p) => p.into_inner(),
@@ -516,7 +690,8 @@ pub fn net_info(cid: u32) -> Option<(u32, i64)> {
     if !s.net || s.shared.stop.load(Ordering::SeqCst) {
         return None;
     }
-    Some((s.display_id, s.delay_ms.load(Ordering::Relaxed)))
+    let vol = f32::from_bits(s.shared.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    Some((s.display_id, s.delay_ms.load(Ordering::Relaxed), vol))
 }
 
 /// Updates the manual client audio delay (ms, -1 = auto) of a session.
@@ -546,7 +721,7 @@ pub fn poll(cid: u32) -> Pumped {
         if let Some(f) = latest.as_ref() {
             if f.seq > s.last_seq {
                 s.last_seq = f.seq;
-                frame_out = Some((s.display_id, f.w, f.h, f.rgb.clone()));
+                frame_out = Some((s.display_id, s.x, s.y, f.w, f.h, f.rgb.clone()));
             }
         }
     }
@@ -567,7 +742,7 @@ pub fn poll(cid: u32) -> Pumped {
     }
 }
 
-fn add_input(cmd: &mut Command, url: &str) {
+fn add_input(cmd: &mut Command, url: &str, ss_ms: u64) {
     if url.starts_with("http://") || url.starts_with("https://") {
         cmd.args([
             "-reconnect",
@@ -581,9 +756,143 @@ fn add_input(cmd: &mut Command, url: &str) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
         );
     }
+    if ss_ms > 0 {
+        cmd.args(["-ss", &format!("{:.3}", ss_ms as f64 / 1000.0)]);
+    }
     cmd.arg("-i").arg(url);
 }
 
+fn parse_ffmpeg_duration_ms(stderr: &str) -> Option<u64> {
+    let idx = stderr.find("Duration:")?;
+    let rest = stderr[idx + "Duration:".len()..].trim_start();
+    let tok = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()?
+        .trim();
+    if tok.is_empty() || tok.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let mut parts = tok.split(':');
+    let hh: u64 = parts.next()?.parse().ok()?;
+    let mm: u64 = parts.next()?.parse().ok()?;
+    let sec_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (ss_s, frac_s) = match sec_part.split_once('.') {
+        Some((s, f)) => (s, f),
+        None => (sec_part, ""),
+    };
+    let ss: u64 = ss_s.parse().ok()?;
+    let mut ms: u64 = 0;
+    if !frac_s.is_empty() {
+        let mut digits = [0u8; 3];
+        for (i, b) in frac_s.bytes().take(3).enumerate() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            digits[i] = b - b'0';
+        }
+        ms = (digits[0] as u64) * 100 + (digits[1] as u64) * 10 + (digits[2] as u64);
+    }
+    Some(((hh * 3600 + mm * 60 + ss) * 1000).saturating_add(ms))
+}
+
+fn probe_duration_ms(ffmpeg: &Path, input: &str, stop: &Arc<AtomicBool>) -> Option<u64> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "info"]);
+    add_input(&mut cmd, input, 0);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let stderr_handle = child.stderr.take().map(spawn_stderr_reader);
+    let start = std::time::Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) || start.elapsed() >= Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break,
+        }
+    }
+    let stderr = stderr_handle
+        .and_then(|jh| jh.join().ok())
+        .unwrap_or_default();
+    parse_ffmpeg_duration_ms(&stderr)
+}
+
+fn decode_single_frame(
+    ffmpeg: &Path,
+    input: &str,
+    w: u32,
+    h: u32,
+    ss_ms: u64,
+    sh: &Arc<Shared>,
+    children: &Arc<Mutex<Vec<Child>>>,
+) {
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
+        w = w,
+        h = h
+    );
+    let mut vcmd = Command::new(ffmpeg);
+    vcmd.args(["-hide_banner", "-loglevel", "error"]);
+    add_input(&mut vcmd, input, ss_ms);
+    vcmd.args([
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-frames:v",
+        "1",
+        "-vf",
+        &vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    vcmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    hide_window(&mut vcmd);
+    let Ok(mut child) = vcmd.spawn() else {
+        return;
+    };
+    let pid = child.id();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    if !register_child(sh, children, child) {
+        return;
+    }
+    let frame_size = (w as usize) * (h as usize) * 3;
+    let mut buf = vec![0u8; frame_size];
+    if stdout.read_exact(&mut buf).is_ok() && !sh.stop.load(Ordering::SeqCst) {
+        let seq = sh.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut latest) = sh.latest.lock() {
+            *latest = Some(Frame {
+                seq,
+                w,
+                h,
+                rgb: buf,
+            });
+        }
+    }
+    let _ = take_and_wait_child(children, pid);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker(
     cid: u32,
     url: &str,
@@ -688,131 +997,238 @@ fn worker(
     if sh.stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    set_state(sh, "buffering...");
-    if audio_mode == "pc" || audio_mode == "both" || audio_mode == "net" {
-        if let Err(e) = spawn_pc_audio(&ffmpeg, &inputs, sh, children) {
-            crate::hlog(&format!("media cid={} pc audio start failed: {}", cid, e));
+    if let Some(dur) = probe_duration_ms(&ffmpeg, &inputs[0], &sh.stop) {
+        if dur > 0 {
+            sh.dur_ms.store(dur, Ordering::Relaxed);
         }
     }
-    if audio_mode == "net" {
-        if let Err(e) = spawn_net_audio(cid, &ffmpeg, &inputs, sh, children) {
-            crate::hlog(&format!("media cid={} net audio start failed: {}", cid, e));
-        }
+    if sh.stop.load(Ordering::SeqCst) {
+        return Ok(());
     }
-    if (audio_mode == "speaker" || audio_mode == "both") && has_speaker {
-        if let Err(e) = spawn_audio(&ffmpeg, &inputs, sh, children) {
-            crate::hlog(&format!("media cid={} audio start failed: {}", cid, e));
-        }
-    }
-    // Video process: open only the video stream URL (inputs[0]) so an unusable
-    // audio stream URL can never abort video decoding.
+    sh.ready.store(true, Ordering::SeqCst);
+
     let vf = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30",
         w = w,
         h = h
     );
-    let mut vcmd = Command::new(&ffmpeg);
-    vcmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
-    add_input(&mut vcmd, &inputs[0]);
-    vcmd.args([
-        "-map",
-        "0:v:0",
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &vf,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
-    vcmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null());
-    hide_window(&mut vcmd);
-    let mut child = vcmd.spawn().map_err(|e| format!("ffmpeg start: {}", e))?;
-    let video_pid = child.id();
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout".to_string())?;
-    let stderr_handle = child.stderr.take().map(spawn_stderr_reader);
-    if !register_child(sh, children, child) {
-        return Ok(());
-    }
     let frame_size = (w as usize) * (h as usize) * 3;
-    let mut buf = vec![0u8; frame_size];
-    let mut first = true;
-    loop {
+    let mut base_pos_ms: u64 = 0;
+
+    'play: loop {
         if sh.stop.load(Ordering::SeqCst) {
-            break;
+            set_state(sh, "stopped");
+            return Ok(());
         }
-        match stdout.read_exact(&mut buf) {
-            Ok(()) => {
-                if first {
-                    first = false;
-                    set_state(sh, "playing");
-                }
-                let seq = sh.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                if let Ok(mut latest) = sh.latest.lock() {
-                    *latest = Some(Frame {
-                        seq,
-                        w,
-                        h,
-                        rgb: buf.clone(),
-                    });
-                }
+        let req = sh.seek_req.swap(-1, Ordering::SeqCst);
+        if req >= 0 {
+            let dur = sh.dur_ms.load(Ordering::Relaxed);
+            let target = if dur > 0 {
+                (req as u64).min(dur)
+            } else {
+                req as u64
+            };
+            base_pos_ms = target;
+            sh.pos_ms.store(target, Ordering::Relaxed);
+        }
+        if sh.paused.load(Ordering::SeqCst) {
+            set_state(sh, "paused");
+            if req >= 0 {
+                decode_single_frame(&ffmpeg, &inputs[0], w, h, base_pos_ms, sh, children);
             }
-            Err(_) => {
+            while !sh.stop.load(Ordering::SeqCst)
+                && sh.paused.load(Ordering::SeqCst)
+                && sh.seek_req.load(Ordering::SeqCst) < 0
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            continue 'play;
+        }
+
+        let my_gen = sh.pipe_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let pipe_stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut ps = sh.pipe_stop.lock().unwrap_or_else(|p| p.into_inner());
+            *ps = pipe_stop.clone();
+        }
+        if audio_mode == "net" {
+            let _ = take_net_tx();
+        }
+        set_state(sh, "buffering");
+
+        if audio_mode == "pc" || audio_mode == "both" || audio_mode == "net" {
+            if let Err(e) = spawn_pc_audio(&ffmpeg, &inputs, base_pos_ms, sh, &pipe_stop, my_gen, children) {
+                crate::hlog(&format!("media cid={} pc audio start failed: {}", cid, e));
+            }
+        }
+        if audio_mode == "net" {
+            if let Err(e) = spawn_net_audio(cid, &ffmpeg, &inputs, base_pos_ms, sh, &pipe_stop, my_gen, children) {
+                crate::hlog(&format!("media cid={} net audio start failed: {}", cid, e));
+            }
+        }
+        if (audio_mode == "speaker" || audio_mode == "both") && has_speaker {
+            if let Err(e) = spawn_audio(&ffmpeg, &inputs, base_pos_ms, sh, &pipe_stop, my_gen, children) {
+                crate::hlog(&format!("media cid={} audio start failed: {}", cid, e));
+            }
+        }
+
+        // Video process: open only the video stream URL (inputs[0]) so an unusable
+        // audio stream URL can never abort video decoding.
+        let mut vcmd = Command::new(&ffmpeg);
+        vcmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+        add_input(&mut vcmd, &inputs[0], base_pos_ms);
+        vcmd.args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        vcmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        hide_window(&mut vcmd);
+        let mut child = vcmd.spawn().map_err(|e| format!("ffmpeg start: {}", e))?;
+        let video_pid = child.id();
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout".to_string())?;
+        let stderr_handle = child.stderr.take().map(spawn_stderr_reader);
+        if !register_pipe_child(sh, children, my_gen, child) {
+            pipe_stop.store(true, Ordering::SeqCst);
+            if let Some(jh) = stderr_handle {
+                let _ = jh.join();
+            }
+            if sh.stop.load(Ordering::SeqCst) {
+                set_state(sh, "stopped");
+                return Ok(());
+            }
+            continue 'play;
+        }
+        let mut buf = vec![0u8; frame_size];
+        let mut first = true;
+        let mut frames: u64 = 0;
+        loop {
+            if sh.stop.load(Ordering::SeqCst)
+                || pipe_stop.load(Ordering::SeqCst)
+                || sh.paused.load(Ordering::SeqCst)
+                || sh.seek_req.load(Ordering::SeqCst) >= 0
+            {
                 break;
             }
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => {
+                    if sh.stop.load(Ordering::SeqCst)
+                        || pipe_stop.load(Ordering::SeqCst)
+                        || sh.paused.load(Ordering::SeqCst)
+                        || sh.seek_req.load(Ordering::SeqCst) >= 0
+                    {
+                        break;
+                    }
+                    if first {
+                        first = false;
+                        set_state(sh, "playing");
+                    }
+                    frames += 1;
+                    let cur_pos = base_pos_ms.saturating_add(frames * 1000 / 30);
+                    sh.pos_ms.store(cur_pos, Ordering::Relaxed);
+                    let seq = sh.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Ok(mut latest) = sh.latest.lock() {
+                        *latest = Some(Frame {
+                            seq,
+                            w,
+                            h,
+                            rgb: buf.clone(),
+                        });
+                    }
+                }
+                Err(_) => {
+                    break;
+                }
+            }
         }
-    }
-    if sh.stop.load(Ordering::SeqCst) {
+        base_pos_ms = sh.pos_ms.load(Ordering::Relaxed);
+        if sh.stop.load(Ordering::SeqCst) {
+            pipe_stop.store(true, Ordering::SeqCst);
+            kill_all_children(children);
+            if let Some(jh) = stderr_handle {
+                let _ = jh.join();
+            }
+            set_state(sh, "stopped");
+            return Ok(());
+        }
+        let interrupted = pipe_stop.load(Ordering::SeqCst)
+            || sh.paused.load(Ordering::SeqCst)
+            || sh.seek_req.load(Ordering::SeqCst) >= 0;
+        if interrupted {
+            pipe_stop.store(true, Ordering::SeqCst);
+            kill_all_children(children);
+            if let Some(jh) = stderr_handle {
+                let _ = jh.join();
+            }
+            continue 'play;
+        }
+        let exit_code = take_and_wait_child(children, video_pid).and_then(|s| s.code());
+        let stderr_all = stderr_handle
+            .and_then(|jh| jh.join().ok())
+            .unwrap_or_default();
+        pipe_stop.store(true, Ordering::SeqCst);
         kill_all_children(children);
-        if let Some(jh) = stderr_handle {
-            let _ = jh.join();
+        if sh.stop.load(Ordering::SeqCst) {
+            set_state(sh, "stopped");
+            return Ok(());
         }
-        set_state(sh, "stopped");
-        return Ok(());
-    }
-    let exit_code = take_and_wait_child(children, video_pid).and_then(|s| s.code());
-    let stderr_all = stderr_handle
-        .and_then(|jh| jh.join().ok())
-        .unwrap_or_default();
-    if sh.stop.load(Ordering::SeqCst) {
-        set_state(sh, "stopped");
-    } else if first {
-        let summary = summarize_ffmpeg_err(&stderr_all, exit_code);
-        crate::hlog(&format!(
-            "media cid={} ffmpeg failed ({}x{}, exit={:?}): {}",
-            cid, w, h, exit_code, summary
-        ));
-        let msg = if !summary.is_empty() {
-            format!("error: ffmpeg: {}", summary)
-        } else if let Some(code) = exit_code {
-            format!("error: no video frames decoded (exit {})", code)
-        } else {
-            "error: no video frames decoded".to_string()
-        };
-        set_state(sh, msg);
-    } else if let Some(code) = exit_code.filter(|&c| c != 0) {
-        let summary = summarize_ffmpeg_err(&stderr_all, Some(code));
-        crate::hlog(&format!(
-            "media cid={} ffmpeg exited with code {}: {}",
-            cid, code, summary
-        ));
-        if !summary.is_empty() {
-            set_state(sh, format!("error: ffmpeg: {}", summary));
-        } else {
-            set_state(sh, "ended");
+        if sh.paused.load(Ordering::SeqCst) || sh.seek_req.load(Ordering::SeqCst) >= 0 {
+            continue 'play;
         }
-    } else {
+        if first && !(base_pos_ms > 0 && exit_code == Some(0)) {
+            let summary = summarize_ffmpeg_err(&stderr_all, exit_code);
+            crate::hlog(&format!(
+                "media cid={} ffmpeg failed ({}x{}, exit={:?}): {}",
+                cid, w, h, exit_code, summary
+            ));
+            let msg = if !summary.is_empty() {
+                format!("error: ffmpeg: {}", summary)
+            } else if let Some(code) = exit_code {
+                format!("error: no video frames decoded (exit {})", code)
+            } else {
+                "error: no video frames decoded".to_string()
+            };
+            set_state(sh, msg);
+            return Ok(());
+        } else if let Some(code) = exit_code.filter(|&c| c != 0) {
+            let summary = summarize_ffmpeg_err(&stderr_all, Some(code));
+            crate::hlog(&format!(
+                "media cid={} ffmpeg exited with code {}: {}",
+                cid, code, summary
+            ));
+            if !summary.is_empty() {
+                set_state(sh, format!("error: ffmpeg: {}", summary));
+                return Ok(());
+            }
+        }
         set_state(sh, "ended");
+        let dur = sh.dur_ms.load(Ordering::Relaxed);
+        if dur > 0 {
+            sh.pos_ms.store(dur, Ordering::Relaxed);
+            base_pos_ms = dur;
+        }
+        while !sh.stop.load(Ordering::SeqCst) && sh.seek_req.load(Ordering::SeqCst) < 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if sh.stop.load(Ordering::SeqCst) {
+            set_state(sh, "stopped");
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -877,9 +1293,14 @@ fn apply_gain(buf: &mut [u8], g: f32) {
 /// Plays decoded 48 kHz stereo s16le PCM from `pcm` through WinMM waveOut on
 /// the default sound device. `delay_ms` holds that many milliseconds of
 /// decoded audio back before submitting it (shifts playback later); it can be
-/// changed live, the hold-back buffer grows/shrinks accordingly. The current
-/// `AUDIO_GAIN` (distance attenuation) is applied per submitted chunk.
-fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms: Arc<AtomicU32>) {
+/// changed live, the hold-back buffer grows/shrinks accordingly. The effective
+/// gain is `AUDIO_GAIN` (distance attenuation) * `volume` (player volume).
+fn spawn_waveout(
+    pcm: std::process::ChildStdout,
+    stop: Arc<AtomicBool>,
+    delay_ms: Arc<AtomicU32>,
+    volume: Arc<AtomicU32>,
+) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         {
@@ -936,7 +1357,6 @@ fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms
                 let rc = waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, 0);
                 if rc != 0 || hwo.is_null() {
                     crate::hlog(&format!("media audio: waveOutOpen failed ({})", rc));
-                    stop.store(true, Ordering::SeqCst);
                     return;
                 }
                 const CHUNK: usize = 9600; // 50 ms of 48 kHz stereo s16
@@ -987,16 +1407,18 @@ fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms
                         if chunk.is_empty() {
                             break;
                         }
-                        let g = gain();
+                        let vol = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                        let g = (gain() * vol).clamp(0.0, 1.0);
                         if (g - 1.0).abs() > 0.001 {
                             apply_gain(&mut chunk, g);
                         }
                         if first_submit {
                             first_submit = false;
                             crate::hlog(&format!(
-                                "media audio: waveOut playback started (delay={}ms gain={:.2})",
+                                "media audio: waveOut playback started (delay={}ms gain={:.2} vol={:.2})",
                                 delay_ms.load(Ordering::Relaxed),
-                                g
+                                g,
+                                vol
                             ));
                         }
                         let mut slot = Slot {
@@ -1019,11 +1441,17 @@ fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                // Let already queued buffers finish (up to ~600 ms).
-                let mut waited = 0u32;
-                while waited < 600 && queue.iter().any(|s| s.hdr.dw_flags & WHDR_DONE == 0) {
-                    std::thread::sleep(Duration::from_millis(10));
-                    waited += 10;
+                // Let already queued buffers finish on natural EOF (up to ~600 ms);
+                // on stop/pause/seek reset immediately with no trailing tail.
+                if !stop.load(Ordering::SeqCst) {
+                    let mut waited = 0u32;
+                    while waited < 600
+                        && !stop.load(Ordering::SeqCst)
+                        && queue.iter().any(|s| s.hdr.dw_flags & WHDR_DONE == 0)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        waited += 10;
+                    }
                 }
                 waveOutReset(hwo);
                 while let Some(mut slot) = queue.pop_front() {
@@ -1036,7 +1464,7 @@ fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms
         }
         #[cfg(not(windows))]
         {
-            let _ = (&pcm, &stop, &delay_ms);
+            let _ = (&pcm, &stop, &delay_ms, &volume);
         }
     });
 }
@@ -1047,7 +1475,10 @@ fn spawn_waveout(pcm: std::process::ChildStdout, stop: Arc<AtomicBool>, delay_ms
 fn spawn_pc_audio(
     ffmpeg: &Path,
     inputs: &[String],
+    ss_ms: u64,
     sh: &Arc<Shared>,
+    pipe_stop: &Arc<AtomicBool>,
+    my_gen: u64,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
     let audio_src = if inputs.len() >= 2 {
@@ -1057,7 +1488,7 @@ fn spawn_pc_audio(
     };
     let mut acmd = Command::new(ffmpeg);
     acmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
-    add_input(&mut acmd, audio_src);
+    add_input(&mut acmd, audio_src, ss_ms);
     acmd.args([
         "-vn",
         "-ac",
@@ -1079,21 +1510,30 @@ fn spawn_pc_audio(
         .stdout
         .take()
         .ok_or_else(|| "ffmpeg audio stdout".to_string())?;
-    if !register_child(sh, children, child) {
+    if !register_pipe_child(sh, children, my_gen, child) {
         return Ok(());
     }
-    spawn_waveout(stdout, sh.stop.clone(), Arc::new(AtomicU32::new(0)));
+    spawn_waveout(
+        stdout,
+        pipe_stop.clone(),
+        Arc::new(AtomicU32::new(0)),
+        sh.volume.clone(),
+    );
     Ok(())
 }
 
 /// Host-side network audio source: encodes the audio stream to Opus 128 kbps
 /// (Ogg pages flushed every ~20 ms) and queues the pages for the game DLL,
 /// which fans them out to clients over Steam P2P.
+#[allow(clippy::too_many_arguments)]
 fn spawn_net_audio(
     cid: u32,
     ffmpeg: &Path,
     inputs: &[String],
+    ss_ms: u64,
     sh: &Arc<Shared>,
+    pipe_stop: &Arc<AtomicBool>,
+    my_gen: u64,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
     let audio_src = if inputs.len() >= 2 {
@@ -1103,7 +1543,7 @@ fn spawn_net_audio(
     };
     let mut acmd = Command::new(ffmpeg);
     acmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
-    add_input(&mut acmd, audio_src);
+    add_input(&mut acmd, audio_src, ss_ms);
     acmd.args([
         "-vn",
         "-ac",
@@ -1134,20 +1574,24 @@ fn spawn_net_audio(
         .take()
         .ok_or_else(|| "ffmpeg net audio stdout".to_string())?;
     let stderr_handle = child.stderr.take().map(spawn_stderr_reader);
-    if !register_child(sh, children, child) {
+    if !register_pipe_child(sh, children, my_gen, child) {
         return Ok(());
     }
     let sh2 = sh.clone();
+    let ps2 = pipe_stop.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut total: u64 = 0;
         loop {
-            if sh2.stop.load(Ordering::SeqCst) {
+            if ps2.load(Ordering::SeqCst) || sh2.stop.load(Ordering::SeqCst) {
                 break;
             }
             match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if ps2.load(Ordering::SeqCst) || sh2.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     total += n as u64;
                     net_tx_push(buf[..n].to_vec());
                 }
@@ -1156,7 +1600,7 @@ fn spawn_net_audio(
         let err_txt = stderr_handle
             .and_then(|jh| jh.join().ok())
             .unwrap_or_default();
-        if !sh2.stop.load(Ordering::SeqCst) {
+        if !ps2.load(Ordering::SeqCst) && !sh2.stop.load(Ordering::SeqCst) {
             let summary = summarize_ffmpeg_err(&err_txt, None);
             if !summary.is_empty() || total == 0 {
                 crate::hlog(&format!(
@@ -1173,6 +1617,7 @@ fn start_ogg_decoder(
     ff: &Path,
     stop: &Arc<AtomicBool>,
     delay_ms: &Arc<AtomicU32>,
+    volume: &Arc<AtomicU32>,
 ) -> Result<(Child, std::process::ChildStdin, std::thread::JoinHandle<String>), String> {
     let mut dcmd = Command::new(ff);
     dcmd.args([
@@ -1199,18 +1644,20 @@ fn start_ogg_decoder(
         .take()
         .map(spawn_stderr_reader)
         .unwrap_or_else(|| std::thread::spawn(|| String::new()));
-    spawn_waveout(stdout, stop.clone(), delay_ms.clone());
+    spawn_waveout(stdout, stop.clone(), delay_ms.clone(), volume.clone());
     Ok((child, stdin, et))
 }
 
 /// Starts the Ogg/Opus decoder once ffmpeg is resolved: feeds the captured
 /// header pages first and any buffered chunks (skipping the stream prefix
-/// already sent as header). Returns Ok(false) while ffmpeg is still being
+/// already sent as header). Returns Ok(None) while ffmpeg is still being
 /// resolved.
+#[allow(clippy::too_many_arguments)]
 fn net_client_try_start(
     ffm: &Arc<Mutex<Option<Result<PathBuf, String>>>>,
     stop: &Arc<AtomicBool>,
     delay_ms: &Arc<AtomicU32>,
+    volume: &Arc<AtomicU32>,
     child: &mut Option<Child>,
     stdin: &mut Option<std::process::ChildStdin>,
     err_thread: &mut Option<std::thread::JoinHandle<String>>,
@@ -1226,7 +1673,7 @@ fn net_client_try_start(
     };
     match ready {
         Some(Ok(ff)) => {
-            let (c, si, et) = start_ogg_decoder(&ff, stop, delay_ms)?;
+            let (c, si, et) = start_ogg_decoder(&ff, stop, delay_ms, volume)?;
             *child = Some(c);
             *stdin = Some(si);
             *err_thread = Some(et);
@@ -1265,15 +1712,22 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
         .get("delayMs")
         .and_then(|v| v.as_i64())
         .unwrap_or(120);
+    let vol0 = open_msg
+        .get("volume")
+        .and_then(|v| v.as_f64())
+        .map(|v| if v.is_finite() { (v as f32).clamp(0.0, 1.0) } else { 1.0 })
+        .unwrap_or(1.0);
     let cid = open_msg.get("cid").and_then(|v| v.as_u64()).unwrap_or(0);
     let delay_ms = Arc::new(AtomicU32::new(delay0.clamp(0, 2000) as u32));
+    let volume = Arc::new(AtomicU32::new(vol0.to_bits()));
     set_gain(1.0);
     crate::hlog(&format!(
-        "audio_net client open cid={} delayMs={}",
+        "audio_net client open cid={} delayMs={} vol={:.2}",
         cid,
-        delay_ms.load(Ordering::Relaxed)
+        delay_ms.load(Ordering::Relaxed),
+        vol0
     ));
-    let stop = Arc::new(AtomicBool::new(false));
+    let mut dec_stop = Arc::new(AtomicBool::new(false));
     // Resolve (and if needed download) ffmpeg in the background so the
     // connection keeps draining its socket meanwhile.
     let ffm: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
@@ -1289,8 +1743,8 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
     let mut stdin: Option<std::process::ChildStdin> = None;
     let mut err_thread: Option<std::thread::JoinHandle<String>> = None;
     // Ogg header pages (OpusHead + OpusTags) from the stream start: needed to
-    // initialise the decoder when it starts late (ffmpeg download/spawn) or
-    // when joining mid-stream.
+    // initialise the decoder when it starts late (ffmpeg download/spawn),
+    // when joining mid-stream, or after a seek/resume restart.
     let mut hdr: Vec<u8> = Vec::new();
     let mut hdr_pages = 0u32;
     let mut hdr_done = false;
@@ -1368,22 +1822,29 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
                         }
                     }
                     if child.is_none() {
+                        pending.push_back((chunk_off, data));
+                        while pending.len() > PENDING_MAX {
+                            pending.pop_front();
+                        }
+                        if !hdr_done {
+                            continue;
+                        }
                         match net_client_try_start(
                             &ffm,
-                            &stop,
+                            &dec_stop,
                             &delay_ms,
+                            &volume,
                             &mut child,
                             &mut stdin,
                             &mut err_thread,
                             &hdr,
                             &mut pending,
                         ) {
-                            Ok(Some(fed)) => total_fed += fed as u64,
+                            Ok(Some(fed)) => {
+                                total_fed += fed as u64;
+                                continue;
+                            }
                             Ok(None) => {
-                                pending.push_back((chunk_off, data));
-                                while pending.len() > PENDING_MAX {
-                                    pending.pop_front();
-                                }
                                 continue;
                             }
                             Err(e) => {
@@ -1414,6 +1875,30 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
                                 let g = v.get("g").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
                                 set_gain(g);
                             }
+                            Some("audio_volume") => {
+                                let vol = v.get("v").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                                let vol = if vol.is_finite() { vol.clamp(0.0, 1.0) } else { 1.0 };
+                                volume.store(vol.to_bits(), Ordering::Relaxed);
+                            }
+                            Some("audio_net_restart") => {
+                                dec_stop.store(true, Ordering::SeqCst);
+                                drop(stdin.take());
+                                if let Some(mut ch) = child.take() {
+                                    let _ = ch.kill();
+                                    let _ = ch.wait();
+                                }
+                                if let Some(et) = err_thread.take() {
+                                    let _ = et.join();
+                                }
+                                dec_stop = Arc::new(AtomicBool::new(false));
+                                hdr.clear();
+                                hdr_pages = 0;
+                                hdr_done = false;
+                                parse_buf.clear();
+                                pending.clear();
+                                stream_off = 0;
+                                crate::hlog(&format!("audio_net client restart cid={}", cid));
+                            }
                             Some("audio_net_close") => break 'outer,
                             _ => {}
                         }
@@ -1429,13 +1914,14 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                // No new data: if ffmpeg became ready meanwhile, start the
-                // decoder so buffered audio starts playing.
-                if child.is_none() {
+                // No new data: if headers and ffmpeg are ready meanwhile, start
+                // the decoder so buffered audio starts playing.
+                if child.is_none() && hdr_done {
                     match net_client_try_start(
                         &ffm,
-                        &stop,
+                        &dec_stop,
                         &delay_ms,
+                        &volume,
                         &mut child,
                         &mut stdin,
                         &mut err_thread,
@@ -1475,7 +1961,7 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
             }
         }
     }
-    stop.store(true, Ordering::SeqCst);
+    dec_stop.store(true, Ordering::SeqCst);
     if let Some(et) = err_thread {
         let txt = et.join().unwrap_or_default();
         let summary = summarize_ffmpeg_err(&txt, None);
@@ -1493,13 +1979,16 @@ pub fn net_client_conn(mut stream: std::net::TcpStream, open_msg: &Value) -> std
 fn spawn_audio(
     ffmpeg: &Path,
     inputs: &[String],
+    ss_ms: u64,
     sh: &Arc<Shared>,
+    pipe_stop: &Arc<AtomicBool>,
+    my_gen: u64,
     children: &Arc<Mutex<Vec<Child>>>,
 ) -> Result<(), String> {
     let audio_src = if inputs.len() >= 2 { &inputs[1] } else { &inputs[0] };
     let mut acmd = Command::new(ffmpeg);
     acmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
-    add_input(&mut acmd, audio_src);
+    add_input(&mut acmd, audio_src, ss_ms);
     acmd.args([
         "-vn",
         "-ac",
@@ -1519,15 +2008,19 @@ fn spawn_audio(
         .stdout
         .take()
         .ok_or_else(|| "ffmpeg audio stdout".to_string())?;
-    if !register_child(sh, children, child) {
+    if !register_pipe_child(sh, children, my_gen, child) {
         return Ok(());
     }
     let sh2 = sh.clone();
+    let ps2 = pipe_stop.clone();
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 800 * 2]; // 0.1 s at 8 kHz mono i16
         let mut prev_rms = 0.0f32;
-        while !sh2.stop.load(Ordering::SeqCst) {
+        while !ps2.load(Ordering::SeqCst) && !sh2.stop.load(Ordering::SeqCst) {
             if stdout.read_exact(&mut buf).is_err() {
+                break;
+            }
+            if ps2.load(Ordering::SeqCst) || sh2.stop.load(Ordering::SeqCst) {
                 break;
             }
             let mut samples = Vec::with_capacity(800);
@@ -1719,12 +2212,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_ffmpeg_duration_ms_cases() {
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("  Duration: 00:00:18.96, start: 0.000000, bitrate: 123 kb/s"),
+            Some(18_960)
+        );
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("Duration: 01:02:03.456, start: 0.0"),
+            Some((3600 + 120 + 3) * 1000 + 456)
+        );
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("Duration: 00:01:05.5, bitrate: 10 kb/s"),
+            Some(65_500)
+        );
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("Duration: 00:02:00, bitrate: 10 kb/s"),
+            Some(120_000)
+        );
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("Duration: 00:00:04.04, start: 0"),
+            Some(4_040)
+        );
+        assert_eq!(
+            super::parse_ffmpeg_duration_ms("Duration: N/A, start: 0.0"),
+            None
+        );
+        assert_eq!(super::parse_ffmpeg_duration_ms("no duration here"), None);
+        assert_eq!(super::parse_ffmpeg_duration_ms("Duration: 00:xx:00.00,"), None);
+    }
+
+    #[test]
     #[ignore]
     fn media_pc_audio_probe() {
         let cid = 4244;
         let r = super::start_with_audio(
             cid,
             "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string(),
+            1,
+            1,
             1,
             64,
             36,
@@ -1772,9 +2297,12 @@ mod tests {
             .status();
         assert!(st.map(|s| s.success()).unwrap_or(false), "ffmpeg lavfi failed");
         let cid = 4245;
+        super::set_volume(cid, 0.75);
         let r = super::start_with_audio(
             cid,
             wav.to_string_lossy().to_string(),
+            1,
+            1,
             1,
             64,
             36,
@@ -1800,8 +2328,8 @@ mod tests {
             super::status(cid)
         );
         assert_eq!(&got[0][..4], b"OggS", "first chunk is not Ogg");
-        let info = super::net_info(cid);
-        assert!(info.is_some(), "net_info must be active");
+        let info = super::net_info(cid).expect("net_info must be active");
+        assert!((info.2 - 0.75).abs() < 0.01, "expected vol=0.75, got {:?}", info);
         super::set_delay(cid, 250);
         assert_eq!(super::net_info(cid).unwrap().1, 250);
         super::stop(cid);
@@ -1812,7 +2340,7 @@ mod tests {
         let chunk_count = got.len();
         let writer = std::thread::spawn(move || {
             let mut s = std::net::TcpStream::connect(addr).unwrap();
-            let open = serde_json::json!({"t":"audio_net_open","cid":1,"delayMs":50});
+            let open = serde_json::json!({"t":"audio_net_open","cid":1,"delayMs":50,"volume":0.5});
             crate::protocol::write_json(&mut s, &open).unwrap();
             for c in &got {
                 crate::protocol::write_frame(&mut s, crate::protocol::FRAME_AUDIO_NET, c).unwrap();
@@ -1826,5 +2354,110 @@ mod tests {
         super::net_client_conn(stream, &msg).unwrap();
         writer.join().unwrap();
         println!("net audio chunks={} bytes={}", chunk_count, total_bytes);
+    }
+
+    #[test]
+    #[ignore]
+    fn media_control_probe() {
+        let dir = std::env::temp_dir().join("scx_media_ctrl_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4 = dir.join("ctrl.mp4");
+        let ff = super::tool_dir().join("ffmpeg.exe");
+        let st = std::process::Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=64x36:rate=30:duration=4", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&mp4)
+            .status();
+        assert!(st.map(|s| s.success()).unwrap_or(false), "ffmpeg lavfi failed");
+
+        let cid = 4246;
+        super::set_volume(cid, 0.35);
+        assert!((super::get_volume(cid) - 0.35).abs() < 0.01);
+        let r = super::start_with_audio(
+            cid,
+            mp4.to_string_lossy().to_string(),
+            9,
+            5,
+            7,
+            64,
+            36,
+            None,
+            "none",
+            -1,
+        );
+        assert!(r.is_ok(), "{:?}", r);
+
+        let mut first_frame = None;
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let p = super::poll(cid);
+            if let Some(f) = p.frame {
+                first_frame = Some(f);
+                break;
+            }
+            let s = super::status(cid);
+            if s.starts_with("error:") {
+                panic!("media error: {}", s);
+            }
+        }
+        let (did, x, y, w, h, _rgb) = first_frame.expect("expected initial frame");
+        assert_eq!((did, x, y, w, h), (9, 5, 7, 64, 36));
+        let dur = super::get_dur_ms(cid);
+        assert!((3500..=4500).contains(&dur), "unexpected dur_ms={}", dur);
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pos1 = super::get_pos_ms(cid);
+        assert!(pos1 > 0, "expected pos_ms > 0");
+
+        super::set_paused(cid, true);
+        let mut paused_ok = false;
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if super::status(cid) == "paused" && super::is_paused(cid) {
+                paused_ok = true;
+                break;
+            }
+        }
+        assert!(paused_ok, "expected paused state, got {}", super::status(cid));
+
+        // Seek while paused should emit a preview frame and remain paused.
+        let _ = super::poll(cid);
+        super::seek_ms(cid, 2000);
+        let mut preview = false;
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if super::poll(cid).frame.is_some() {
+                preview = true;
+                break;
+            }
+        }
+        assert!(preview, "expected preview frame on paused seek");
+        assert!(super::is_paused(cid), "must stay paused after seek");
+        assert_eq!(super::get_pos_ms(cid), 2000);
+
+        super::set_paused(cid, false);
+        let mut advanced = false;
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if super::get_pos_ms(cid) > 2050 && super::status(cid) == "playing" {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(
+            advanced,
+            "expected playback to advance past 2050ms (pos={} status={})",
+            super::get_pos_ms(cid),
+            super::status(cid)
+        );
+        super::set_volume(cid, 0.8);
+        assert!((super::get_volume(cid) - 0.8).abs() < 0.01);
+        super::stop(cid);
+        assert_eq!(super::status(cid), "stopped");
+        println!("media_control_probe OK: dur={}ms pos1={}ms", dur, pos1);
     }
 }
