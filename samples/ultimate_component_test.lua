@@ -73,6 +73,25 @@ local function module_tests()
     assert(v:length() == 5)
     return "len=5"
   end)
+  T("coroutine", function()
+    local co = coroutine.wrap(function(a)
+      local b = coroutine.yield(a + 1)
+      return b * 2
+    end)
+    return co(10) .. "," .. co(21)
+  end)
+  T("perf", function()
+    local m = sc.perf.mem_kb()
+    sc.perf.reset_peak()
+    local p = sc.perf.peak_kb()
+    assert(m > 0 and p > 0 and type(sc.perf.cpu_ms()) == "number")
+    return string.format("%.0f KB", m)
+  end)
+  T("net.self", function()
+    sc.net.send("scx_ultimate_self", { x = 1 })
+    assert(sc.net.recv("scx_ultimate_self") == nil)
+    return "isolated"
+  end)
   T("json", function()
     local s = sc.json.toString({ a = 1, b = "x", arr = { 1, 2 } })
     assert(type(s) == "string")
@@ -260,6 +279,28 @@ local function display_tests()
       and math.floor(p.g * 255 + 0.5) == 0
       and math.floor(p.b * 255 + 0.5) == 170)
     return "255,0,170"
+  end)
+  T("Display.drawSprite", function()
+    screen.clear("000000")
+    local n = screen.drawSprite(2, 2, 2, 2,
+      { "ff0000", "00ff00", "00ff00", "ff0000" }, "00ff00")
+    screen.update()
+    local a = screen.getPixel(2, 2)
+    local b = screen.getPixel(3, 2)
+    assert(n == 2 and math.floor(a.r * 255 + 0.5) == 255 and b.g == 0)
+    return "2 px"
+  end)
+  T("font.register", function()
+    sc.font.register("UltraTiny", {
+      fontWidth = 1, fontHeight = 1,
+      charset = { ["A"] = { "#" } }, errorChar = { "?" },
+    })
+    screen.clear("000000")
+    screen.drawText(1, 1, "A", "ff0000", "UltraTiny", 16, false)
+    screen.update()
+    local p = screen.getPixel(1, 1)
+    assert(math.floor(p.r * 255 + 0.5) == 255)
+    return "1x1 glyph"
   end)
   T("Display.loadImage", function()
     screen.clear("000000")

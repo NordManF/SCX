@@ -5,7 +5,7 @@ use mlua::{
     VmState,
 };
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -129,7 +129,9 @@ fn build_lua(
     // LuaJIT build with LUAJIT_ENABLE_CHECKHOOK or a watchdog design.
     let _ = &deadline;
 
-    let host = make_host(&lua, cid, conn, out, files, displays)
+    let font_map: Rc<RefCell<HashMap<String, Arc<crate::display::FontData>>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let host = make_host(&lua, cid, conn, out, files, displays, font_map.clone())
         .map_err(|e| format!("host funcs: {}", e))?;
     let globals = lua.globals();
     globals
@@ -444,6 +446,38 @@ fn lv_color_to_id(
     }
 }
 
+/// Parses a font table ({fontWidth, fontHeight, charset, errorChar}) into a
+/// FontData. Used by disp_text (first use) and HOST.disp_font_register.
+fn font_from_lua_table(tbl: &Table) -> mlua::Result<Arc<crate::display::FontData>> {
+    let fw = (tbl.get::<i64>("fontWidth").unwrap_or(6) as i32).max(1);
+    let fh = (tbl.get::<i64>("fontHeight").unwrap_or(8) as i32).max(1);
+    let mut charset = HashMap::new();
+    if let Ok(cs) = tbl.get::<Table>("charset") {
+        for pair in cs.pairs::<LV, Table>() {
+            let (k, rows_tbl) = pair?;
+            if let LV::String(ks) = k {
+                let mut rows = Vec::new();
+                for r in rows_tbl.sequence_values::<String>() {
+                    rows.push(r?);
+                }
+                charset.insert(ks.to_str()?.to_string(), rows);
+            }
+        }
+    }
+    let mut error = Vec::new();
+    if let Ok(et) = tbl.get::<Table>("errorChar") {
+        for r in et.sequence_values::<String>() {
+            error.push(r?);
+        }
+    }
+    Ok(Arc::new(crate::display::FontData {
+        width: fw,
+        height: fh,
+        charset,
+        error,
+    }))
+}
+
 /// Coalesces strictly consecutive same-color 1D runs (+x or +y) into filled
 /// rects to cut Pending enum entries for bulk image and pixel-table uploads.
 struct PixelRunEmitter {
@@ -634,6 +668,7 @@ fn make_host(
     out: SharedOut,
     files: SharedFiles,
     displays: SharedDisplays,
+    fonts: Rc<RefCell<HashMap<String, Arc<crate::display::FontData>>>>,
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
 
@@ -1118,8 +1153,7 @@ fn make_host(
     }
     {
         let displays = displays.clone();
-        let fonts: Rc<RefCell<HashMap<String, Arc<crate::display::FontData>>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+        let fonts = fonts.clone();
         t.set(
             "disp_text",
             lua.create_function(
@@ -1143,33 +1177,7 @@ fn make_host(
                                 LV::Table(t) => t,
                                 _ => return Err(a_err("drawText: font must be a table")),
                             };
-                            let fw = tbl.get::<i64>("fontWidth").unwrap_or(6) as i32;
-                            let fh = tbl.get::<i64>("fontHeight").unwrap_or(8) as i32;
-                            let mut charset = HashMap::new();
-                            if let Ok(cs) = tbl.get::<Table>("charset") {
-                                for pair in cs.pairs::<LV, Table>() {
-                                    let (k, rows_tbl) = pair?;
-                                    if let LV::String(ks) = k {
-                                        let mut rows = Vec::new();
-                                        for r in rows_tbl.sequence_values::<String>() {
-                                            rows.push(r?);
-                                        }
-                                        charset.insert(ks.to_str()?.to_string(), rows);
-                                    }
-                                }
-                            }
-                            let mut error = Vec::new();
-                            if let Ok(et) = tbl.get::<Table>("errorChar") {
-                                for r in et.sequence_values::<String>() {
-                                    error.push(r?);
-                                }
-                            }
-                            let fd = Arc::new(crate::display::FontData {
-                                width: fw,
-                                height: fh,
-                                charset,
-                                error,
-                            });
+                            let fd = font_from_lua_table(&tbl)?;
                             fonts.borrow_mut().insert(fname.clone(), fd.clone());
                             fd
                         }
@@ -1335,6 +1343,163 @@ fn make_host(
                 disp.set_threshold(v);
                 Ok(())
             })?,
+        )?;
+    }
+    // --- async HTTP (WinHTTP) ---
+    {
+        t.set(
+            "http_start",
+            lua.create_function(move |_lua, (url, timeout): (String, Option<u32>)| {
+                crate::http::start(url, timeout.unwrap_or(10_000), cid).map_err(a_err)
+            })?,
+        )?;
+        t.set(
+            "http_poll",
+            lua.create_function(move |lua, _: ()| {
+                let list = crate::http::poll(cid);
+                let out = lua.create_table()?;
+                for (i, d) in list.into_iter().enumerate() {
+                    let e = lua.create_table()?;
+                    e.set("id", d.id)?;
+                    e.set("ok", d.ok)?;
+                    e.set("status", d.status)?;
+                    e.set("body", d.body)?;
+                    e.set("err", d.err)?;
+                    out.raw_set(i + 1, e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    // --- world-local LAN bus between computers ---
+    {
+        t.set(
+            "net_send",
+            lua.create_function(move |lua, (channel, payload): (String, LV)| {
+                let v: Value = match payload {
+                    LV::Nil => Value::Null,
+                    v => lua.from_value::<Value>(v)?,
+                };
+                Ok(crate::net::send(cid, &channel, v))
+            })?,
+        )?;
+        t.set(
+            "net_recv",
+            lua.create_function(move |lua, channel: String| {
+                let list = crate::net::recv(cid, &channel);
+                let out = lua.create_table()?;
+                for (i, (from, seq, payload)) in list.into_iter().enumerate() {
+                    let e = lua.create_table()?;
+                    e.set("from", from)?;
+                    e.set("seq", seq)?;
+                    e.set("data", lua.to_value(&payload)?)?;
+                    out.raw_set(i + 1, e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        t.set(
+            "net_clear",
+            lua.create_function(move |_lua, channel: String| {
+                crate::net::clear(cid, &channel);
+                Ok(())
+            })?,
+        )?;
+    }
+    // --- metrics ---
+    {
+        let peak = Rc::new(Cell::new(0usize));
+        let peak_m = peak.clone();
+        let peak_r = peak.clone();
+        t.set(
+            "perf_mem",
+            lua.create_function(move |lua, _: ()| {
+                let mem = lua.used_memory();
+                if mem > peak_m.get() {
+                    peak_m.set(mem);
+                }
+                Ok(mem as f64 / 1024.0)
+            })?,
+        )?;
+        t.set(
+            "perf_peak",
+            lua.create_function(move |_lua, _: ()| Ok(peak_r.get() as f64 / 1024.0))?,
+        )?;
+        t.set(
+            "perf_reset_peak",
+            lua.create_function(move |lua, _: ()| {
+                peak.set(lua.used_memory());
+                Ok(())
+            })?,
+        )?;
+    }
+    // --- custom fonts + sprite blit ---
+    {
+        let fonts = fonts.clone();
+        t.set(
+            "disp_font_register",
+            lua.create_function(move |_lua, (name, tbl): (String, LV)| {
+                let tbl = match tbl {
+                    LV::Table(t) => t,
+                    _ => return Err(a_err("font must be a table")),
+                };
+                let fd = font_from_lua_table(&tbl)?;
+                fonts.borrow_mut().insert(name, fd);
+                Ok(true)
+            })?,
+        )?;
+    }
+    {
+        let displays = displays.clone();
+        t.set(
+            "disp_sprite",
+            lua.create_function(
+                move |lua,
+                      (did, x, y, w, h, pixels, transparent): (
+                    u32,
+                    i32,
+                    i32,
+                    u32,
+                    u32,
+                    Table,
+                    LV,
+                )| {
+                    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+                        return Err(a_err("bad sprite size"));
+                    }
+                    let k_sc = lua.create_string("__sc_type")?;
+                    let k_r = lua.create_string("r")?;
+                    let k_g = lua.create_string("g")?;
+                    let k_b = lua.create_string("b")?;
+                    let transparent_id: Option<u32> = match &transparent {
+                        LV::Nil => None,
+                        v => Some(lv_color_to_id(v, &k_sc, &k_r, &k_g, &k_b)?),
+                    };
+                    let mut d = displays.borrow_mut();
+                    let disp = d.get_mut(&did).ok_or_else(|| a_err("unknown display"))?;
+                    let mut drawn = 0u32;
+                    for iy in 0..h {
+                        for ix in 0..w {
+                            let idx = iy * w + ix + 1;
+                            let v: LV = pixels.raw_get(idx)?;
+                            if matches!(v, LV::Nil) {
+                                continue;
+                            }
+                            let cid = lv_color_to_id(&v, &k_sc, &k_r, &k_g, &k_b)?;
+                            if Some(cid) == transparent_id {
+                                continue;
+                            }
+                            disp.pixel_pending(
+                                (x + ix as i32) as f64,
+                                (y + iy as i32) as f64,
+                                cid,
+                            );
+                            drawn += 1;
+                        }
+                    }
+                    Ok(drawn)
+                },
+            )?,
         )?;
     }
     Ok(t)
@@ -1545,6 +1710,13 @@ impl Computer {
                     // onLoad/onError/... have no fresh snapshot: drop the
                     // previous tick's state so proxies fall back to RPC.
                     self.lua.globals().set("SCX_STATE", LV::Nil)?;
+                }
+            }
+            // Host pump: deliver completed async HTTP responses to script
+            // callbacks before the user callback runs.
+            if let Ok(pump) = self.env.get::<LV>("__scx_pump") {
+                if let LV::Function(pf) = pump {
+                    let _ = pf.call::<()>(());
                 }
             }
             let val: LV = self.env.get(name)?;
@@ -2108,4 +2280,158 @@ fn multidisplay_enable_touch_forwards_to_children() {
     assert_eq!(rd_ids, vec![1, 2], "cmds: {:?}", cmds);
 }
 
+#[test]
+fn new_apis_coroutine_perf_font_sprite() {
+    let (conn, _server) = loopback_conn();
+    let components = json!({
+        "Displays": [ {"id": 1, "props": {"width": 16, "height": 16, "scale": 1}} ]
+    });
+    let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
+    let displays: SharedDisplays = Rc::new(RefCell::new(create_displays(&components)));
+    let out: SharedOut = Rc::new(RefCell::new(TickOut::default()));
+    let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(5)));
+    let (lua, env) = build_lua(1, conn, &components, files, displays.clone(), out, deadline)
+        .expect("build_lua");
+    lua.load(
+        r#"
+local co = coroutine.wrap(function(a)
+    local b = coroutine.yield(a + 1)
+    return b * 2
+end)
+local r1 = co(10)
+local r2 = co(21)
+assert(r1 == 11 and r2 == 42, 'coroutine ' .. tostring(r1) .. ',' .. tostring(r2))
+local mem = sc.perf.mem_kb()
+assert(mem > 0, 'mem_kb')
+local pk = sc.perf.peak_kb()
+assert(pk > 0, 'peak_kb')
+assert(type(sc.perf.cpu_ms()) == 'number', 'cpu_ms')
+sc.perf.reset_peak()
+sc.font.register('Tiny', { fontWidth = 1, fontHeight = 1, charset = { ['A'] = { '#' } }, errorChar = { '?' } })
+local d = sc.getDisplays()[1]
+d.clear('000000')
+d.drawText(1, 1, 'A', 'ff0000', 'Tiny', 16, false)
+d.update()
+local p = d.getPixel(1, 1)
+assert(p and math.floor(p.r * 255 + 0.5) == 255 and p.g == 0, 'custom font pixel')
+d.clear('000000')
+local n = d.drawSprite(3, 3, 2, 2, { 'ff0000', '00ff00', '00ff00', 'ff0000' }, '00ff00')
+assert(n == 2, 'sprite drawn ' .. tostring(n))
+d.update()
+local a = d.getPixel(3, 3)
+local b = d.getPixel(4, 3)
+local c = d.getPixel(4, 4)
+assert(a.r == 1 and a.g == 0, 'sprite A')
+assert(b.r == 0 and b.g == 0, 'sprite transparent')
+assert(c.r == 1 and c.g == 0, 'sprite C')
+"#,
+    )
+    .set_environment(env)
+    .exec()
+    .expect("new apis script");
+    let d = displays.borrow();
+    assert_eq!(d.get(&1).unwrap().get_pixel(3, 3), Some(0xFF0000));
+    assert_eq!(d.get(&1).unwrap().get_pixel(4, 4), Some(0xFF0000));
+}
+
+#[test]
+fn net_bus_between_computers() {
+    let mk = |cid: u32| {
+        let (conn, _server) = loopback_conn();
+        let components = json!({});
+        let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
+        let displays: SharedDisplays = Rc::new(RefCell::new(HashMap::new()));
+        let out: SharedOut = Rc::new(RefCell::new(TickOut::default()));
+        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(5)));
+        build_lua(cid, conn, &components, files, displays, out, deadline).expect("build_lua")
+    };
+    let (lua1, env1) = mk(101);
+    let (lua2, env2) = mk(202);
+    let chan = "scx_test_chan_bus_1";
+    lua1.load(&format!(
+        "sc.net.send('{}', {{ v = 42, s = 'hi', list = {{ 1, 2 }} }})",
+        chan
+    ))
+    .set_environment(env1.clone())
+    .exec()
+    .expect("send from 101");
+
+    lua2.load(&format!(
+        r#"
+local m = sc.net.recv('{chan}')
+assert(type(m) == 'table' and #m == 1, 'recv count')
+assert(m[1].from == 101, 'from')
+assert(m[1].data.v == 42 and m[1].data.s == 'hi' and m[1].data.list[2] == 2, 'payload')
+assert(sc.net.recv('{chan}') == nil, 'queue drained')
+sc.net.send('{chan}', 'pong')
+"#,
+        chan = chan
+    ))
+    .set_environment(env2)
+    .exec()
+    .expect("recv/send on 202");
+
+    lua1.load(&format!(
+        r#"
+local m = sc.net.recv('{chan}')
+assert(type(m) == 'table' and #m == 1 and m[1].from == 202 and m[1].data == 'pong', 'reply')
+"#,
+        chan = chan
+    ))
+    .set_environment(env1)
+    .exec()
+    .expect("recv reply on 101");
+}
+
+#[test]
+fn http_callback_pumped_from_host() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+        let body = "pong-body";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let (conn, _server) = loopback_conn();
+    let components = json!({});
+    let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
+    let displays: SharedDisplays = Rc::new(RefCell::new(HashMap::new()));
+    let out: SharedOut = Rc::new(RefCell::new(TickOut::default()));
+    let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(5)));
+    let (lua, env) = build_lua(303, conn, &components, files, displays, out, deadline)
+        .expect("build_lua");
+    lua.load(&format!(
+        r#"
+sc.http.get('http://{addr}/cb', function(ok, status, body)
+    HTTP_RES = tostring(ok) .. ',' .. tostring(status) .. ',' .. tostring(body)
+end)
+"#,
+        addr = addr
+    ))
+    .set_environment(env.clone())
+    .exec()
+    .expect("http get");
+    let mut got: Option<String> = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(30));
+        let pump: Function = env.get("__scx_pump").expect("pump");
+        let _ = pump.call::<()>(());
+        if let Ok(LV::String(s)) = env.get::<LV>("HTTP_RES") {
+            got = Some(s.to_str().unwrap().to_string());
+            break;
+        }
+    }
+    let got = got.expect("http callback result");
+    assert!(got.starts_with("true,200,pong-body"), "got: {}", got);
+    let _ = server.join();
+}
 }

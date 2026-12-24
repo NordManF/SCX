@@ -5,6 +5,8 @@ mod computer;
 mod conn;
 mod display;
 mod fonts;
+mod http;
+mod net;
 mod protocol;
 
 use app::App;

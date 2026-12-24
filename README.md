@@ -80,6 +80,25 @@ localId мода, старые миры, существующие скрипты
   `examples.json`, список языков; быстрый `json.lua`.
 - **RPC-объекты**: Hologram object (`getObject`) и Antenna
   (`NetworkPort.getAntenna()`) работают через `$h`-хендлы и прокси-методы.
+- **Дополнительные API хоста**:
+  - `sc.http.get(url, callback[, timeout_ms])` — асинхронный HTTP(S) GET через
+    WinHTTP хоста (callback `(ok, status, body_or_err)`, до 8 параллельных
+    запросов, таймаут 1–60 с, лимит ответа 4 МБ);
+  - `coroutine` (create/resume/yield/wrap/status) в песочнице LuaJIT;
+  - `sc.net.send(channel, data)` / `sc.net.recv(channel)` — виртуальная LAN-шина
+    между компьютерами одного мира (broadcast по каналу, отправитель себя не
+    получает, очередь до 256 сообщений на канал);
+  - `sc.fs.read/write/append/exists/isdir/mkdir/remove/list/flush` — файловое
+    дерево на Hard Drive (хранится в ключе `__scx_fs` блоба диска, каждая
+    запись сохраняется через `load`/`save`, данные других ключей не затрагиваются);
+  - `sc.perf.mem_kb()/peak_kb()/reset_peak()/cpu_ms()` — метрики памяти Lua и CPU;
+  - `sc.font.register(name, fontTable)` — свой bitmap-шрифт в формате
+    `{fontWidth, fontHeight, charset, errorChar}`; `display.drawSprite(x, y, w, h,
+    pixels[, transparent])` — блит изображения (row-major таблица цветов).
+
+Примеры: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua) (корутины,
+метрики, fs, LAN, HTTP, свой шрифт и спрайт) и
+[`samples/badapple_512.lua`](samples/badapple_512.lua).
 
 Подробности: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
@@ -92,7 +111,7 @@ installer/  scx-setup.exe: оверлей поверх воркшоп-мода, 
 mod-src/    SCX-скрипты мода: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json ассеты экранов SCXScreen_0..15
 tools/      генератор экранных ассетов
-samples/    примеры скриптов (badapple_512.lua)
+samples/    примеры скриптов (scx_extras_demo.lua, badapple_512.lua)
 docs/       протокол
 patch_mod.py, sync_modules.py  — подготовка overlay и модулей для сборки
 ```
@@ -235,6 +254,25 @@ files are restored from the backup, SCX files are removed).
   `examples.json`, language list; fast `json.lua`.
 - **RPC objects**: Hologram objects (`getObject`) and Antenna
   (`NetworkPort.getAntenna()`) work through `$h` handles and proxy methods.
+- **Extra host APIs**:
+  - `sc.http.get(url, callback[, timeout_ms])` — asynchronous HTTP(S) GET via the
+    host's WinHTTP (callback `(ok, status, body_or_err)`, up to 8 concurrent
+    requests, timeout 1–60 s, 4 MB response limit);
+  - `coroutine` (create/resume/yield/wrap/status) inside the LuaJIT sandbox;
+  - `sc.net.send(channel, data)` / `sc.net.recv(channel)` — virtual LAN bus
+    between computers of the same world (per-channel broadcast, the sender does
+    not receive its own messages, queue up to 256 messages per channel);
+  - `sc.fs.read/write/append/exists/isdir/mkdir/remove/list/flush` — multi-file
+    tree on the Hard Drive (stored under the `__scx_fs` key of the drive blob;
+    every mutation persists through `load`/`save`, other keys are preserved);
+  - `sc.perf.mem_kb()/peak_kb()/reset_peak()/cpu_ms()` — Lua memory / CPU metrics;
+  - `sc.font.register(name, fontTable)` — custom bitmap font in the
+    `{fontWidth, fontHeight, charset, errorChar}` format; `display.drawSprite(x,
+    y, w, h, pixels[, transparent])` — image blit (row-major color table).
+
+Examples: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua)
+(coroutines, metrics, fs, LAN, HTTP, custom font and sprite) and
+[`samples/badapple_512.lua`](samples/badapple_512.lua).
 
 Details: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
@@ -247,7 +285,7 @@ installer/  scx-setup.exe: overlay on top of the Workshop mod, backup, rollback,
 mod-src/    SCX mod scripts: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json assets for SCXScreen_0..15
 tools/      screen asset generator
-samples/    example scripts (badapple_512.lua)
+samples/    example scripts (scx_extras_demo.lua, badapple_512.lua)
 docs/       protocol
 patch_mod.py, sync_modules.py  — overlay and module preparation for the build
 ```

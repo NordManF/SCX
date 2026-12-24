@@ -15,6 +15,7 @@ local _string = string
 local _table = table
 local _math = math
 local _os = os
+local _coroutine = coroutine
 local _bit = bit
 local _debug = debug
 local _loadstring = loadstring
@@ -501,6 +502,15 @@ local function build_env()
     }
     e.bit = _bit
     e.os = { clock = _os.clock, difftime = _os.difftime, time = _os.time }
+    e.coroutine = {
+        create = _coroutine.create,
+        resume = _coroutine.resume,
+        yield = _coroutine.yield,
+        status = _coroutine.status,
+        wrap = _coroutine.wrap,
+        running = _coroutine.running,
+        isyieldable = _coroutine.isyieldable,
+    }
 
     e.assert = _assert
     e.error = _error
@@ -777,6 +787,22 @@ local function make_display_proxy(id, props)
                 HOST.disp_pixel(did, px.x, px.y, color_to_id(px.color))
             end
         end
+    end
+    function proxy.drawSprite(x, y, w, h, pixels, transparent)
+        if _type(pixels) ~= "table" then arg_error("drawSprite", 5, "table", pixels) end
+        if _type(x) ~= "number" or _type(y) ~= "number"
+            or _type(w) ~= "number" or _type(h) ~= "number" then
+            _error("drawSprite expects numbers (x, y, w, h)", 2)
+        end
+        local iw, ih = _math.floor(w), _math.floor(h)
+        if iw < 1 or ih < 1 then _error("drawSprite: bad size", 2) end
+        if #pixels < iw * ih then
+            _error("drawSprite: pixels table is smaller than w*h", 2)
+        end
+        if HOST.disp_sprite then
+            return HOST.disp_sprite(did, _math.floor(x), _math.floor(y), iw, ih, pixels, transparent)
+        end
+        _error("drawSprite unavailable", 2)
     end
     function proxy.drawLine(x, y, x1, y1, color)
         HOST.disp_line(did, x, y, x1, y1, color_to_id(color))
@@ -1718,6 +1744,18 @@ local function build_sc(e)
             return f
         end,
         getDefaultFont = function() return get_font("Lexis") end,
+        register = function(name, fontTbl)
+            if _type(name) ~= "string" or name == "" then
+                _error("sc.font.register(name, fontTable): name must be a string", 2)
+            end
+            if _type(fontTbl) ~= "table" then
+                _error("sc.font.register(name, fontTable): fontTable must be a table", 2)
+            end
+            if not HOST.disp_font_register then _error("font register unavailable", 2) end
+            HOST.disp_font_register(name, fontTbl)
+            font_cache[name] = fontTbl
+            return true
+        end,
     }
     sc.ascfont = {
         getFontNames = function() return {} end,
@@ -1726,6 +1764,310 @@ local function build_sc(e)
         drawText = function(...) end,
         applyDisplayFunctions = function() end,
     }
+
+    -- ------------------------------------------------------------------
+    -- sc.net: world-local LAN bus between computers (shared scx-host)
+    -- Message data may contain plain tables, strings, numbers, booleans,
+    -- Color/Vec3/Quat tables.
+    -- ------------------------------------------------------------------
+    sc.net = {
+        send = function(channel, data)
+            if _type(channel) ~= "string" or channel == "" then
+                _error("sc.net.send(channel, data): channel must be a non-empty string", 2)
+            end
+            if not HOST.net_send then _error("sc.net unavailable", 2) end
+            return HOST.net_send(channel, to_wire(data))
+        end,
+        recv = function(channel)
+            if _type(channel) ~= "string" then
+                _error("sc.net.recv(channel): channel must be a string", 2)
+            end
+            if not HOST.net_recv then return nil end
+            local ok, list = _pcall(HOST.net_recv, channel)
+            if not ok or _type(list) ~= "table" or #list == 0 then return nil end
+            local out = {}
+            for i = 1, #list do
+                local m = list[i]
+                out[i] = { from = m.from, seq = m.seq, data = from_wire(m.data) }
+            end
+            return out
+        end,
+        clear = function(channel)
+            if _type(channel) == "string" and HOST.net_clear then
+                _pcall(HOST.net_clear, channel)
+            end
+        end,
+    }
+
+    -- ------------------------------------------------------------------
+    -- sc.http: async HTTP(S) GET via the host process (WinHTTP)
+    -- sc.http.get(url, callback[, timeout_ms])
+    -- callback(ok, status, body_or_err)
+    -- ------------------------------------------------------------------
+    local http_cbs = {}
+    local http_pump
+    http_pump = function()
+        if not HOST.http_poll then return end
+        local ok, list = _pcall(HOST.http_poll)
+        if not ok or _type(list) ~= "table" then return end
+        for i = 1, #list do
+            local r = list[i]
+            local cb = http_cbs[r.id]
+            if cb then
+                http_cbs[r.id] = nil
+                local okc, err = _pcall(cb, r.ok == true, _tonumber(r.status) or 0,
+                    r.ok == true and r.body or r.err)
+                if not okc then
+                    HOST.log("#F14C4C[SCX] http callback error: " .. _tostring(err) .. "\n")
+                end
+            end
+        end
+    end
+    sc.http = {
+        get = function(url, callback, timeout_ms)
+            if _type(url) ~= "string" then
+                _error("sc.http.get(url, callback): url must be a string", 2)
+            end
+            if _type(callback) ~= "function" then
+                _error("sc.http.get(url, callback): callback must be a function", 2)
+            end
+            if not HOST.http_start then _error("sc.http unavailable", 2) end
+            local ok, id = _pcall(HOST.http_start, url, timeout_ms)
+            if not ok then _error("sc.http.get: " .. _tostring(id), 2) end
+            http_cbs[id] = callback
+            return id
+        end,
+        cancel = function(id)
+            if id ~= nil then http_cbs[id] = nil end
+        end,
+        poll = http_pump,
+    }
+
+    -- ------------------------------------------------------------------
+    -- sc.perf: host memory / CPU metrics
+    -- ------------------------------------------------------------------
+    sc.perf = {
+        mem_kb = function()
+            if HOST.perf_mem then
+                local ok, v = _pcall(HOST.perf_mem)
+                if ok then return v end
+            end
+            return 0
+        end,
+        peak_kb = function()
+            if HOST.perf_peak then
+                local ok, v = _pcall(HOST.perf_peak)
+                if ok then return v end
+            end
+            return 0
+        end,
+        reset_peak = function()
+            if HOST.perf_reset_peak then _pcall(HOST.perf_reset_peak) end
+        end,
+        cpu_ms = function()
+            return _os.clock() * 1000
+        end,
+    }
+
+    -- ------------------------------------------------------------------
+    -- sc.fs: multi-file filesystem on the computer's Hard Drive.
+    -- The tree is stored in a reserved "__scx_fs" key of the drive's save
+    -- blob; every mutation merges and persists it (load -> set -> save).
+    -- ------------------------------------------------------------------
+    local fs_cache = nil
+    local function fs_drive_id()
+        local list = COMPONENTS["Harddrives"] or {}
+        local d = list[1]
+        return d and d.id or nil
+    end
+    local function fs_norm(path)
+        if _type(path) ~= "string" or path == "" then return nil end
+        if _string.sub(path, 1, 1) ~= "/" then path = "/" .. path end
+        local parts = {}
+        for seg in _string.gmatch(path, "[^/]+") do
+            if seg == ".." then
+                if #parts > 0 then _table.remove(parts) end
+            elseif seg ~= "." then
+                parts[#parts + 1] = seg
+            end
+        end
+        return "/" .. _table.concat(parts, "/")
+    end
+    local function fs_parent(path)
+        local parent = _string.match(path, "^(.*)/[^/]+$")
+        if not parent or parent == "" then return "/" end
+        return parent
+    end
+    local function fs_add_parents(st, path)
+        local p = fs_parent(path)
+        while p and p ~= "/" do
+            st.dirs[p] = true
+            p = fs_parent(p)
+        end
+    end
+    local function fs_ensure()
+        local did = fs_drive_id()
+        if not did then return nil, "no hard drive connected" end
+        if fs_cache and fs_cache.did == did then return fs_cache end
+        local ok, blob = _pcall(do_rpc, "Harddrives", did, "load", {})
+        if not ok or _type(blob) ~= "table" then return nil, "hard drive load failed" end
+        local files, dirs = {}, {}
+        local raw = blob["__scx_fs"]
+        if _type(raw) == "table" then
+            if _type(raw.files) == "table" then
+                for k, v in _pairs(raw.files) do
+                    if _type(k) == "string" and _type(v) == "string" then files[k] = v end
+                end
+            end
+            if _type(raw.dirs) == "table" then
+                for k, v in _pairs(raw.dirs) do
+                    if v and _type(k) == "string" then dirs[k] = true end
+                end
+            end
+        end
+        dirs["/"] = true
+        fs_cache = { did = did, files = files, dirs = dirs }
+        return fs_cache
+    end
+    local function fs_persist(st)
+        local ok, cur = _pcall(do_rpc, "Harddrives", st.did, "load", {})
+        local blob = (ok and _type(cur) == "table") and cur or {}
+        local dirs = {}
+        for k in _pairs(st.dirs) do if k ~= "/" then dirs[k] = true end end
+        blob["__scx_fs"] = { files = st.files, dirs = dirs }
+        local ok2, err = _pcall(do_rpc, "Harddrives", st.did, "save", { blob })
+        if not ok2 then return nil, _tostring(err) end
+        return true
+    end
+    sc.fs = {
+        available = function() return fs_drive_id() ~= nil end,
+        read = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p then return nil, "bad path" end
+            local v = st.files[p]
+            if v == nil then return nil, "not found" end
+            return v
+        end,
+        write = function(path, content)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p or p == "/" then return nil, "bad path" end
+            if st.dirs[p] then return nil, "is a directory" end
+            if _type(content) ~= "string" then content = sc_tostring(content) end
+            st.files[p] = content
+            fs_add_parents(st, p)
+            return fs_persist(st)
+        end,
+        append = function(path, content)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p or p == "/" then return nil, "bad path" end
+            if st.dirs[p] then return nil, "is a directory" end
+            if _type(content) ~= "string" then content = sc_tostring(content) end
+            st.files[p] = (st.files[p] or "") .. content
+            fs_add_parents(st, p)
+            return fs_persist(st)
+        end,
+        exists = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p then return false end
+            return st.files[p] ~= nil or st.dirs[p] == true
+        end,
+        isdir = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            return p ~= nil and st.dirs[p] == true
+        end,
+        mkdir = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p or p == "/" then return nil, "bad path" end
+            if st.files[p] then return nil, "file exists" end
+            st.dirs[p] = true
+            fs_add_parents(st, p)
+            return fs_persist(st)
+        end,
+        remove = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p or p == "/" then return nil, "bad path" end
+            if st.files[p] ~= nil then
+                st.files[p] = nil
+                return fs_persist(st)
+            end
+            if st.dirs[p] then
+                local prefix = p .. "/"
+                for k in _pairs(st.files) do
+                    if _string.sub(k, 1, #prefix) == prefix then
+                        return nil, "directory not empty"
+                    end
+                end
+                for k in _pairs(st.dirs) do
+                    if k ~= p and _string.sub(k, 1, #prefix) == prefix then
+                        return nil, "directory not empty"
+                    end
+                end
+                st.dirs[p] = nil
+                return fs_persist(st)
+            end
+            return nil, "not found"
+        end,
+        list = function(path)
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            local p = fs_norm(path)
+            if not p then return nil, "bad path" end
+            if st.files[p] ~= nil then return nil, "not a directory" end
+            if not st.dirs[p] then return nil, "not found" end
+            local prefix = (p == "/") and "/" or (p .. "/")
+            local plen = #prefix
+            local seen = {}
+            local function add_from(k, isFile)
+                if _string.sub(k, 1, plen) ~= prefix then return end
+                local rest = _string.sub(k, plen + 1)
+                if rest == "" then return end
+                local slash = _string.find(rest, "/")
+                local name = slash and _string.sub(rest, 1, slash - 1) or rest
+                if not seen[name] then
+                    seen[name] = isFile and "file" or "dir"
+                elseif not slash and isFile then
+                    seen[name] = "file"
+                end
+            end
+            for k in _pairs(st.files) do add_from(k, true) end
+            for k in _pairs(st.dirs) do add_from(k, false) end
+            local out = {}
+            for name, typ in _pairs(seen) do
+                local full = prefix .. name
+                out[#out + 1] = {
+                    name = name,
+                    type = typ,
+                    size = typ == "file" and #(st.files[full] or "") or nil,
+                }
+            end
+            _table.sort(out, function(a, b)
+                if a.type ~= b.type then return a.type == "dir" end
+                return a.name < b.name
+            end)
+            return out
+        end,
+        flush = function()
+            local st, err = fs_ensure()
+            if not st then return nil, err end
+            return fs_persist(st)
+        end,
+    }
+
+    e.__scx_pump = http_pump
     return sc
 end
 

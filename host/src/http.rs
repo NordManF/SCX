@@ -1,0 +1,443 @@
+//! Minimal asynchronous HTTP(S) GET client backed by WinHTTP (Windows
+//! built-in, HTTPS through Schannel). No extra crates: the host is a small
+//! Rust binary that already links against the system DLLs.
+//!
+//! `start(url, timeout_ms)` spawns a worker thread and returns a request id.
+//! `poll()` drains finished requests; the Lua sandbox calls it once per tick
+//! (pump) and invokes the script's callback.
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+type Hinternet = *mut c_void;
+
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(
+        psz_agent_w: *const u16,
+        dw_access_type: u32,
+        psz_proxy_w: *const u16,
+        psz_proxy_bypass_w: *const u16,
+        dw_flags: u32,
+    ) -> Hinternet;
+    fn WinHttpConnect(
+        h_session: Hinternet,
+        pswz_server_name: *const u16,
+        n_server_port: u16,
+        dw_reserved: u32,
+    ) -> Hinternet;
+    fn WinHttpOpenRequest(
+        h_connect: Hinternet,
+        pwsz_verb: *const u16,
+        pwsz_object_name: *const u16,
+        pwsz_version: *const u16,
+        pwsz_referrer: *const u16,
+        ppwsz_accept_types: *const *const u16,
+        dw_flags: u32,
+    ) -> Hinternet;
+    fn WinHttpSendRequest(
+        h_request: Hinternet,
+        lpsz_headers: *const u16,
+        dw_headers_length: u32,
+        lp_optional: *const c_void,
+        dw_optional_length: u32,
+        dw_total_length: u32,
+        dw_context: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(h_request: Hinternet, lp_reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        h_request: Hinternet,
+        dw_info_level: u32,
+        pwsz_name: *const u16,
+        lp_buffer: *mut c_void,
+        lpdw_buffer_length: *mut u32,
+        lpdw_index: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(
+        h_request: Hinternet,
+        lp_buffer: *mut c_void,
+        dw_number_of_bytes_to_read: u32,
+        lpdw_number_of_bytes_read: *mut u32,
+    ) -> i32;
+    fn WinHttpCloseHandle(h_internet: Hinternet) -> i32;
+    fn WinHttpSetTimeouts(
+        h_internet: Hinternet,
+        dw_resolve_timeout: i32,
+        dw_connect_timeout: i32,
+        dw_send_timeout: i32,
+        dw_receive_timeout: i32,
+    ) -> i32;
+}
+
+const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_QUERY_LOCATION: u32 = 33;
+const INTERNET_DEFAULT_HTTP_PORT: u16 = 80;
+const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+const MAX_REDIRECTS: usize = 5;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT: u64 = 8;
+const ITERATIONS: u64 = 1;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static DONE: OnceLock<Mutex<Vec<Done>>> = OnceLock::new();
+
+pub struct Done {
+    pub id: u64,
+    pub owner: u32,
+    pub ok: bool,
+    pub status: u16,
+    pub body: String,
+    pub err: String,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct Url {
+    secure: bool,
+    scheme: String,
+    authority: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_url(url: &str) -> Result<Url, String> {
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("only http:// and https:// URLs are supported".into());
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => {
+            let (a, p) = rest.split_at(i);
+            let p = if p.starts_with('/') {
+                p.to_string()
+            } else {
+                format!("/{}", p)
+            };
+            (a, p)
+        }
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() {
+        return Err("empty host".into());
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1]:port
+        match stripped.find(']') {
+            Some(end) => {
+                let h = &stripped[..end];
+                let tail = &stripped[end + 1..];
+                let port = if let Some(p) = tail.strip_prefix(':') {
+                    p.parse::<u16>().map_err(|_| "bad port".to_string())?
+                } else if secure {
+                    INTERNET_DEFAULT_HTTPS_PORT
+                } else {
+                    INTERNET_DEFAULT_HTTP_PORT
+                };
+                (h.to_string(), port)
+            }
+            None => return Err("bad IPv6 host".into()),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| "bad port".to_string())?,
+            ),
+            _ => (
+                authority.to_string(),
+                if secure {
+                    INTERNET_DEFAULT_HTTPS_PORT
+                } else {
+                    INTERNET_DEFAULT_HTTP_PORT
+                },
+            ),
+        }
+    };
+    if host.is_empty() {
+        return Err("empty host".into());
+    }
+    Ok(Url {
+        secure,
+        scheme: if secure { "https".into() } else { "http".into() },
+        authority: authority.to_string(),
+        host,
+        port,
+        path,
+    })
+}
+
+fn fetch_once(u: &Url, timeout_ms: i32) -> Result<(u16, Option<String>, String), String> {
+    unsafe {
+        let agent = wide("scx-host/0.1");
+        let mut session =
+            WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, ptr::null(), ptr::null(), 0);
+        if session.is_null() {
+            session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+        }
+        if session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let host_w = wide(&u.host);
+        let conn = WinHttpConnect(session, host_w.as_ptr(), u.port, 0);
+        if conn.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".into());
+        }
+        let verb = wide("GET");
+        let path_w = wide(&u.path);
+        let flags = if u.secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let req = WinHttpOpenRequest(
+            conn,
+            verb.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".into());
+        }
+        let send_ok = WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(req, ptr::null_mut()) != 0;
+        if !send_ok {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Err("HTTP request failed (connection/timeout)".into());
+        }
+        let mut status: u32 = 0;
+        let mut slen: u32 = 4;
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut slen,
+            ptr::null_mut(),
+        );
+        let mut location: Option<String> = None;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut buf = [0u16; 2048];
+            let mut len: u32 = (buf.len() * 2) as u32;
+            let q = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_LOCATION,
+                ptr::null(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                ptr::null_mut(),
+            );
+            if q != 0 {
+                let chars = (len / 2) as usize;
+                let end = buf[..chars.min(buf.len())]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(chars.min(buf.len()));
+                if end > 0 {
+                    location = Some(String::from_utf16_lossy(&buf[..end]));
+                }
+            }
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let mut read: u32 = 0;
+            let ok = WinHttpReadData(
+                req,
+                chunk.as_mut_ptr() as *mut c_void,
+                chunk.len() as u32,
+                &mut read,
+            );
+            if ok == 0 {
+                break;
+            }
+            if read == 0 {
+                break;
+            }
+            if body.len() + read as usize > MAX_BODY {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(conn);
+                WinHttpCloseHandle(session);
+                return Err("response body too large".into());
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+        }
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+        Ok((status as u16, location, String::from_utf8_lossy(&body).into_owned()))
+    }
+}
+
+fn resolve_redirect(base: &Url, loc: &str) -> String {
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    if loc.starts_with("//") {
+        return format!("{}:{}", base.scheme, loc);
+    }
+    if loc.starts_with('/') {
+        return format!("{}://{}{}", base.scheme, base.authority, loc);
+    }
+    // Relative path: resolve against the directory of the current path.
+    let dir = match base.path.rfind('/') {
+        Some(i) => &base.path[..=i],
+        None => "/",
+    };
+    format!("{}://{}{}{}", base.scheme, base.authority, dir, loc)
+}
+
+fn get_sync(url: &str, timeout_ms: i32) -> Result<(u16, String), String> {
+    let mut current = url.to_string();
+    for step in 0..=MAX_REDIRECTS {
+        let u = parse_url(&current)?;
+        let (status, loc, body) = fetch_once(&u, timeout_ms)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if step == MAX_REDIRECTS {
+                return Err("too many redirects".into());
+            }
+            let loc = loc.ok_or_else(|| "redirect without Location".to_string())?;
+            current = resolve_redirect(&u, loc.trim());
+            continue;
+        }
+        return Ok((status, body));
+    }
+    Err("too many redirects".into())
+}
+
+/// Starts an asynchronous GET request; returns the request id.
+pub fn start(url: String, timeout_ms: u32, owner: u32) -> Result<u64, String> {
+    let timeout = timeout_ms.clamp(1000, 60000) as i32;
+    if INFLIGHT.load(Ordering::Relaxed) >= MAX_CONCURRENT {
+        return Err("too many concurrent HTTP requests".into());
+    }
+    // Validate the URL before spawning.
+    parse_url(&url)?;
+    INFLIGHT.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_ID.fetch_add(ITERATIONS, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let d = match get_sync(&url, timeout) {
+            Ok((status, body)) => Done {
+                id,
+                owner,
+                ok: (200..400).contains(&status),
+                status,
+                body,
+                err: String::new(),
+            },
+            Err(e) => Done {
+                id,
+                owner,
+                ok: false,
+                status: 0,
+                body: String::new(),
+                err: e,
+            },
+        };
+        if let Ok(mut q) = DONE.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            q.push(d);
+        }
+        INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    });
+    Ok(id)
+}
+
+/// Drains finished requests belonging to `owner` (other owners' results stay
+/// queued for their own `poll`).
+pub fn poll(owner: u32) -> Vec<Done> {
+    let mut guard = match DONE.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let all = std::mem::take(&mut *guard);
+    let mut out = Vec::new();
+    for d in all {
+        if d.owner == owner {
+            out.push(d);
+        } else {
+            guard.push(d);
+        }
+    }
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn parse_urls() {
+        let u = parse_url("https://example.com/a/b?x=1").unwrap();
+        assert!(u.secure && u.host == "example.com" && u.port == 443 && u.path == "/a/b?x=1");
+        let u = parse_url("http://example.com:8080").unwrap();
+        assert!(!u.secure && u.host == "example.com" && u.port == 8080 && u.path == "/");
+        let u = parse_url("http://example.com?q=1").unwrap();
+        assert_eq!(u.path, "/?q=1");
+        assert!(parse_url("ftp://example.com").is_err());
+        assert!(parse_url("not a url").is_err());
+        assert!(parse_url("http://").is_err());
+    }
+
+    #[test]
+    fn http_get_local() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = "hello http";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let id = start(format!("http://{}/test", addr), 3000, 1).unwrap();
+        let mut done = None;
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            for d in poll(1) {
+                if d.id == id {
+                    done = Some(d);
+                }
+            }
+            if done.is_some() {
+                break;
+            }
+        }
+        let d = done.expect("http response");
+        assert!(d.ok, "err={}", d.err);
+        assert_eq!(d.status, 200);
+        assert_eq!(d.body, "hello http");
+        let _ = t.join();
+    }
+}
