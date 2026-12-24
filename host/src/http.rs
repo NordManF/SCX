@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 type Hinternet = *mut c_void;
@@ -81,12 +82,17 @@ const INTERNET_DEFAULT_HTTP_PORT: u16 = 80;
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY: usize = 4 * 1024 * 1024;
-const MAX_CONCURRENT: u64 = 8;
-const ITERATIONS: u64 = 1;
+const MAX_CONCURRENT: u64 = 12;
+const MAX_PENDING: usize = 128;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static INFLIGHT: AtomicU64 = AtomicU64::new(0);
 static DONE: OnceLock<Mutex<Vec<Done>>> = OnceLock::new();
+static PENDING: OnceLock<Mutex<VecDeque<(u64, u32, String, i32)>>> = OnceLock::new();
+
+fn pending() -> &'static Mutex<VecDeque<(u64, u32, String, i32)>> {
+    PENDING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
 
 pub struct Done {
     pub id: u64,
@@ -343,40 +349,68 @@ fn get_sync(url: &str, timeout_ms: i32) -> Result<(u16, Vec<u8>), String> {
     Err("too many redirects".into())
 }
 
-/// Starts an asynchronous GET request; returns the request id.
+fn dispatch() {
+    loop {
+        let job = {
+            let mut q = match pending().lock() {
+                Ok(q) => q,
+                Err(p) => p.into_inner(),
+            };
+            if q.is_empty() || INFLIGHT.load(Ordering::SeqCst) >= MAX_CONCURRENT {
+                None
+            } else {
+                INFLIGHT.fetch_add(1, Ordering::SeqCst);
+                q.pop_front()
+            }
+        };
+        let Some((id, owner, url, timeout)) = job else {
+            break;
+        };
+        std::thread::spawn(move || {
+            let d = match get_sync(&url, timeout) {
+                Ok((status, body)) => Done {
+                    id,
+                    owner,
+                    ok: (200..400).contains(&status),
+                    status,
+                    body,
+                    err: String::new(),
+                },
+                Err(e) => Done {
+                    id,
+                    owner,
+                    ok: false,
+                    status: 0,
+                    body: Vec::new(),
+                    err: e,
+                },
+            };
+            if let Ok(mut q) = DONE.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                q.push(d);
+            }
+            INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+            dispatch();
+        });
+    }
+}
+
+/// Starts an asynchronous GET request; returns the request id. Requests above
+/// the concurrency limit are queued (up to MAX_PENDING) instead of failing.
 pub fn start(url: String, timeout_ms: u32, owner: u32) -> Result<u64, String> {
     let timeout = timeout_ms.clamp(1000, 60000) as i32;
-    if INFLIGHT.load(Ordering::Relaxed) >= MAX_CONCURRENT {
-        return Err("too many concurrent HTTP requests".into());
-    }
-    // Validate the URL before spawning.
     parse_url(&url)?;
-    INFLIGHT.fetch_add(1, Ordering::Relaxed);
-    let id = NEXT_ID.fetch_add(ITERATIONS, Ordering::Relaxed);
-    std::thread::spawn(move || {
-        let d = match get_sync(&url, timeout) {
-            Ok((status, body)) => Done {
-                id,
-                owner,
-                ok: (200..400).contains(&status),
-                status,
-                body,
-                err: String::new(),
-            },
-            Err(e) => Done {
-                id,
-                owner,
-                ok: false,
-                status: 0,
-                body: Vec::new(),
-                err: e,
-            },
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut q = match pending().lock() {
+            Ok(q) => q,
+            Err(p) => p.into_inner(),
         };
-        if let Ok(mut q) = DONE.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            q.push(d);
+        if q.len() >= MAX_PENDING {
+            return Err("HTTP request queue is full".into());
         }
-        INFLIGHT.fetch_sub(1, Ordering::Relaxed);
-    });
+        q.push_back((id, owner, url, timeout));
+    }
+    dispatch();
     Ok(id)
 }
 

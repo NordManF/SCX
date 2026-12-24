@@ -212,6 +212,7 @@ local tick = 0
 local lastKey = nil
 local toast = nil
 local playing = false
+local lastTouchKey = nil
 
 local function log(msg)
   if terminal then pcall(terminal.send, msg) end
@@ -311,11 +312,44 @@ local function open_browser(i)
 end
 
 function onLoad()
+  pcall(display.enableTouchScreen, true)
   run_search(QUERIES[1])
+end
+
+local function poll_touch()
+  if not display.getTouchData then return end
+  local ok, t = pcall(display.getTouchData)
+  if not ok or type(t) ~= "table" then
+    lastTouchKey = nil
+    return
+  end
+  local key = tostring(t.x) .. "," .. tostring(t.y) .. "," .. tostring(t.state)
+  if key == lastTouchKey then return end
+  lastTouchKey = key
+  if t.state ~= 1 then return end
+  if playing then
+    sc.player.stop()
+    playing = false
+    toast = "Stopped"
+    redraw()
+    return
+  end
+  local y = LIST_TOP
+  local last = math.min(#items, scroll + VISIBLE - 1)
+  for i = scroll, last do
+    if t.y >= y and t.y < y + CARD_H then
+      selected = i
+      redraw()
+      play(i)
+      return
+    end
+    y = y + CARD_H
+  end
 end
 
 function onUpdate()
   tick = tick + 1
+  poll_touch()
   if playing then
     if tick % 20 == 0 then
       local st = sc.player.status()
