@@ -93,7 +93,7 @@ pub struct Done {
     pub owner: u32,
     pub ok: bool,
     pub status: u16,
-    pub body: String,
+    pub body: Vec<u8>,
     pub err: String,
 }
 
@@ -179,7 +179,7 @@ fn parse_url(url: &str) -> Result<Url, String> {
     })
 }
 
-fn fetch_once(u: &Url, timeout_ms: i32) -> Result<(u16, Option<String>, String), String> {
+fn fetch_once(u: &Url, timeout_ms: i32) -> Result<(u16, Option<String>, Vec<u8>), String> {
     unsafe {
         let agent = wide("scx-host/0.1");
         let mut session =
@@ -221,7 +221,21 @@ fn fetch_once(u: &Url, timeout_ms: i32) -> Result<(u16, Option<String>, String),
             WinHttpCloseHandle(session);
             return Err("WinHttpOpenRequest failed".into());
         }
-        let send_ok = WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0) != 0
+        // A browser-like User-Agent / Accept-Language avoids consent/empty
+        // pages on sites such as YouTube (WinHTTP has no default UA).
+        let headers = wide(
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\nAccept-Language: en-US,en;q=0.9\r\nAccept: */*",
+        );
+        let hdr_len = (headers.len() - 1) as u32;
+        let send_ok = WinHttpSendRequest(
+            req,
+            headers.as_ptr(),
+            hdr_len,
+            ptr::null(),
+            0,
+            0,
+            0,
+        ) != 0
             && WinHttpReceiveResponse(req, ptr::null_mut()) != 0;
         if !send_ok {
             WinHttpCloseHandle(req);
@@ -289,7 +303,7 @@ fn fetch_once(u: &Url, timeout_ms: i32) -> Result<(u16, Option<String>, String),
         WinHttpCloseHandle(req);
         WinHttpCloseHandle(conn);
         WinHttpCloseHandle(session);
-        Ok((status as u16, location, String::from_utf8_lossy(&body).into_owned()))
+        Ok((status as u16, location, body))
     }
 }
 
@@ -311,7 +325,7 @@ fn resolve_redirect(base: &Url, loc: &str) -> String {
     format!("{}://{}{}{}", base.scheme, base.authority, dir, loc)
 }
 
-fn get_sync(url: &str, timeout_ms: i32) -> Result<(u16, String), String> {
+fn get_sync(url: &str, timeout_ms: i32) -> Result<(u16, Vec<u8>), String> {
     let mut current = url.to_string();
     for step in 0..=MAX_REDIRECTS {
         let u = parse_url(&current)?;
@@ -354,7 +368,7 @@ pub fn start(url: String, timeout_ms: u32, owner: u32) -> Result<u64, String> {
                 owner,
                 ok: false,
                 status: 0,
-                body: String::new(),
+                body: Vec::new(),
                 err: e,
             },
         };
@@ -437,7 +451,7 @@ mod tests {
         let d = done.expect("http response");
         assert!(d.ok, "err={}", d.err);
         assert_eq!(d.status, 200);
-        assert_eq!(d.body, "hello http");
+        assert_eq!(d.body, b"hello http");
         let _ = t.join();
     }
 }
@@ -460,7 +474,43 @@ fn http_probe_youtube() {
     }
     let d = done.expect("youtube response");
     println!("status={} ok={} len={} err={}", d.status, d.ok, d.body.len(), d.err);
-    let low = d.body.to_lowercase();
+    let text = String::from_utf8_lossy(&d.body);
+    let low = text.to_lowercase();
     println!("has <title>: {} has youtube: {}", low.contains("<title"), low.contains("youtube"));
     assert!(d.ok && d.status == 200, "status {} err {}", d.status, d.err);
+}
+
+#[test]
+#[ignore]
+fn http_probe_youtube_search() {
+    let urls = [
+        ("search", "https://www.youtube.com/results?search_query=scrap+mechanic"),
+        ("trending", "https://www.youtube.com/feed/trending"),
+    ];
+    for (name, url) in urls {
+        let id = start(url.to_string(), 15000, 998).unwrap();
+        let mut done = None;
+        for _ in 0..400 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for d in poll(998) {
+                if d.id == id {
+                    done = Some(d);
+                }
+            }
+            if done.is_some() {
+                break;
+            }
+        }
+        let d = done.expect("response");
+        println!(
+            "{}: status={} ok={} len={} err={} videoRenderer={}",
+            name,
+            d.status,
+            d.ok,
+            d.body.len(),
+            d.err,
+            d.body.windows(15).filter(|w| *w == b"\"videoRenderer\"").count()
+        );
+        let _ = std::fs::write(format!("C:\\Windows\\Temp\\yt_{}.html", name), &d.body);
+    }
 }

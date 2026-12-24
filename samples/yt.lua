@@ -1,0 +1,184 @@
+-- ============================================================================
+-- SCX YouTube library (for SC-OS Browser / any script)
+--
+-- Depends on SCX host extras (already in scx-host):
+--   sc.http.get(url, cb[, timeout])   async HTTP(S) GET (binary-safe body)
+--   sc.openUrl(url)                   open URL in the PC default browser
+--   display.drawJpeg(x,y,w,h,bytes)   draw a JPEG from raw bytes
+--
+-- Usage:
+--   local yt = require("/yt.lua")      -- or inline into SC-OS build
+--   yt.search("scrap mechanic", function(ok, items, err) ... end)
+--   yt.fetchThumbnail(item.id, function(ok, jpegBytes) ... end)
+--   yt.oembed(item.id, function(ok, info) ... end)
+--   yt.play(item.id)                   -- opens YouTube in the browser
+--
+-- Playback note: the game display cannot decode YouTube's DASH video/audio
+-- streams, so yt.play() opens the watch page in the system default browser on
+-- the PC that runs the world host (sc.openUrl). Inside the browser app you can
+-- render search results, thumbnails and metadata on the display.
+-- ============================================================================
+
+local YT = {}
+
+local function json_unescape(s)
+  if not s then return nil end
+  s = s:gsub("\\u0026", "&")
+  s = s:gsub("\\/", "/")
+  s = s:gsub('\\"', '"')
+  s = s:gsub("\\\\", "\\")
+  return s
+end
+
+local function url_encode(s)
+  return (tostring(s):gsub("[^%w%-_%.~]", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end))
+end
+
+YT.url_encode = url_encode
+
+function YT.searchUrl(query)
+  return "https://www.youtube.com/results?search_query=" .. url_encode(query or "")
+end
+
+-- Parses the HTML of youtube.com/results (ytInitialData) into a list of videos:
+--   { id, title, channel, length, views, published, thumb, url }
+function YT.parseSearch(html)
+  local out = {}
+  if type(html) ~= "string" then return out end
+  local needle = '"videoRenderer":{'
+  local pos = 1
+  local seen = {}
+  while #out < 60 do
+    local s = string.find(html, needle, pos, true)
+    if not s then break end
+    local chunk = string.sub(html, s, math.min(#html, s + 3500))
+    local id = chunk:match('"videoId":"([%w_-]+)"')
+    if id and not seen[id] then
+      local title = chunk:match('"title":{"runs":%[{"text":"([^"]*)"')
+        or chunk:match('"title":{"simpleText":"([^"]*)"')
+      if title then
+        seen[id] = true
+        local channel = chunk:match('"longBylineText":{"runs":%[{"text":"([^"]*)"')
+          or chunk:match('"ownerText":{"runs":%[{"text":"([^"]*)"')
+          or chunk:match('"shortBylineText":{"runs":%[{"text":"([^"]*)"')
+        local length = chunk:match('"lengthText":.-"simpleText":"([^"]*)"')
+        local published = chunk:match('"publishedTimeText":{"simpleText":"([^"]*)"')
+        local views = chunk:match('"viewCountText":{"simpleText":"([^"]*)"')
+        out[#out + 1] = {
+          id = id,
+          title = json_unescape(title),
+          channel = json_unescape(channel),
+          length = length,
+          views = views,
+          published = published,
+          thumb = YT.thumbnailUrl(id),
+          url = "https://www.youtube.com/watch?v=" .. id,
+        }
+      end
+    end
+    pos = s + #needle
+  end
+  return out
+end
+
+function YT.thumbnailUrl(id, quality)
+  quality = quality or "mqdefault"
+  return "https://i.ytimg.com/vi/" .. tostring(id) .. "/" .. quality .. ".jpg"
+end
+
+-- Asynchronous search: callback(ok, items, err, status, bytes)
+function YT.search(query, callback)
+  return sc.http.get(YT.searchUrl(query), function(ok, status, body)
+    if not ok then
+      callback(false, nil, tostring(body))
+      return
+    end
+    local items = YT.parseSearch(body)
+    callback(true, items, nil, status, #body)
+  end, 20000)
+end
+
+-- /feed/trending returns an empty JS-only shell to plain HTTP clients;
+-- searching "trending now" gives a usable list instead.
+function YT.trending(callback)
+  return YT.search("trending now", callback)
+end
+
+-- Fetches the JPEG thumbnail bytes: callback(ok, jpegBytes, status)
+function YT.fetchThumbnail(id, callback, quality)
+  return sc.http.get(YT.thumbnailUrl(id, quality), function(ok, status, body)
+    if ok and #body > 0 then
+      callback(true, body, status)
+    else
+      callback(false, nil, tostring(body))
+    end
+  end, 15000)
+end
+
+-- oEmbed metadata: callback(ok, info, err, status)
+-- info = { title, author_name, thumbnail_url, width, height, ... }
+function YT.oembed(id, callback)
+  local url = "https://www.youtube.com/oembed?format=json&url=" ..
+    url_encode("https://www.youtube.com/watch?v=" .. tostring(id))
+  return sc.http.get(url, function(ok, status, body)
+    if not ok then
+      callback(false, nil, tostring(body))
+      return
+    end
+    local t = sc.json.toTable(body)
+    if type(t) ~= "table" then
+      callback(false, nil, "bad oembed json")
+      return
+    end
+    callback(true, t, nil, status)
+  end, 15000)
+end
+
+function YT.extractId(url)
+  if type(url) ~= "string" then return nil end
+  return url:match("[?&]v=([%w_-]+)")
+    or url:match("youtu%.be/([%w_-]+)")
+    or url:match("/shorts/([%w_-]+)")
+    or url:match("/embed/([%w_-]+)")
+end
+
+function YT.watchUrl(id)
+  return "https://www.youtube.com/watch?v=" .. tostring(id)
+end
+
+-- Opens the watch page in the system default browser on the PC where the
+-- world host runs (sc.openUrl). Actual video playback happens in that browser:
+-- the game display cannot decode YouTube video streams.
+function YT.play(idOrUrl)
+  local id = YT.extractId(idOrUrl) or idOrUrl
+  if type(id) ~= "string" or id == "" then return nil, "bad video id" end
+  if not sc.openUrl then return nil, "sc.openUrl is not available" end
+  return sc.openUrl(YT.watchUrl(id))
+end
+
+-- Optional helper: draw a video card (thumbnail via drawJpeg + title/meta).
+-- thumbBytes is the binary JPEG from YT.fetchThumbnail.
+function YT.drawCard(display, x, y, w, h, item, thumbBytes, fontName, selected)
+  local bg = selected and "303a55" or "151b2b"
+  display.drawFilledRect(x, y, w, h, bg)
+  if selected then display.drawRect(x, y, w, h, "e95420") end
+  local tw = 0
+  if thumbBytes and #thumbBytes > 0 then
+    local iw = h - 6
+    local ih = math.floor(iw * 9 / 16)
+    if ih > h - 6 then ih = h - 6; iw = math.floor(ih * 16 / 9) end
+    display.drawJpeg(x + 3, y + 3, iw, ih, thumbBytes)
+    tw = iw + 6
+  end
+  display.drawText(x + 3 + tw, y + 3, item.title or "?", "ffffff",
+    fontName or "Lexis", w - tw - 8, true)
+  local meta = (item.channel or "") .. (item.length and ("  " .. item.length) or "")
+  display.drawText(x + 3 + tw, y + h - 23, tostring(item.views or ""), "c9b458",
+    fontName or "Lexis", w - tw - 8, false)
+  display.drawText(x + 3 + tw, y + h - 12, meta, "9fb7d9",
+    fontName or "Lexis", w - tw - 8, false)
+end
+
+return YT

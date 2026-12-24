@@ -1363,7 +1363,8 @@ fn make_host(
                     e.set("id", d.id)?;
                     e.set("ok", d.ok)?;
                     e.set("status", d.status)?;
-                    e.set("body", d.body)?;
+                    // Lua strings are binary-safe: pass raw bytes (JPEG etc.)
+                    e.set("body", lua.create_string(&d.body)?)?;
                     e.set("err", d.err)?;
                     out.raw_set(i + 1, e)?;
                 }
@@ -1492,6 +1493,111 @@ fn make_host(
                             disp.pixel_pending(
                                 (x + ix as i32) as f64,
                                 (y + iy as i32) as f64,
+                                cid,
+                            );
+                            drawn += 1;
+                        }
+                    }
+                    Ok(drawn)
+                },
+            )?,
+        )?;
+    }
+    // --- open a URL in the system default browser ---
+    t.set(
+        "open_url",
+        lua.create_function(move |_lua, url: String| {
+            crate::shell::open_url(&url).map_err(a_err)
+        })?,
+    )?;
+    // --- JPEG image blit (decoded in Rust, nearest-neighbour scaled) ---
+    {
+        let displays = displays.clone();
+        t.set(
+            "disp_jpeg",
+            lua.create_function(
+                move |lua,
+                      (did, x, y, w, h, data, transparent): (
+                    u32,
+                    i32,
+                    i32,
+                    u32,
+                    u32,
+                    mlua::String,
+                    LV,
+                )| {
+                    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                        return Err(a_err("bad jpeg size"));
+                    }
+                    let bytes = data.as_bytes();
+                    let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(&bytes[..]));
+                    let pixels = dec
+                        .decode()
+                        .map_err(|e| a_err(format!("jpeg decode: {}", e)))?;
+                    let info = dec.info().ok_or_else(|| a_err("jpeg info missing"))?;
+                    let sw = info.width as usize;
+                    let sh = info.height as usize;
+                    if sw == 0 || sh == 0 {
+                        return Err(a_err("empty jpeg"));
+                    }
+                    let fmt = info.pixel_format;
+                    let k_sc = lua.create_string("__sc_type")?;
+                    let k_r = lua.create_string("r")?;
+                    let k_g = lua.create_string("g")?;
+                    let k_b = lua.create_string("b")?;
+                    let transparent_id: Option<u32> = match &transparent {
+                        LV::Nil => None,
+                        v => Some(lv_color_to_id(v, &k_sc, &k_r, &k_g, &k_b)?),
+                    };
+                    let mut d = displays.borrow_mut();
+                    let disp = d.get_mut(&did).ok_or_else(|| a_err("unknown display"))?;
+                    let mut drawn = 0u32;
+                    for dy in 0..h as usize {
+                        let sy = dy * sh / h as usize;
+                        for dx in 0..w as usize {
+                            let sx = dx * sw / w as usize;
+                            let idx = sy * sw + sx;
+                            let (r, g, b) = match fmt {
+                                jpeg_decoder::PixelFormat::RGB24 => {
+                                    let p = idx * 3;
+                                    if p + 2 >= pixels.len() {
+                                        continue;
+                                    }
+                                    (pixels[p], pixels[p + 1], pixels[p + 2])
+                                }
+                                jpeg_decoder::PixelFormat::L8 => {
+                                    let v = pixels.get(idx).copied().unwrap_or(0);
+                                    (v, v, v)
+                                }
+                                jpeg_decoder::PixelFormat::L16 => {
+                                    let v = pixels.get(idx * 2).copied().unwrap_or(0);
+                                    (v, v, v)
+                                }
+                                jpeg_decoder::PixelFormat::CMYK32 => {
+                                    let p = idx * 4;
+                                    if p + 3 >= pixels.len() {
+                                        continue;
+                                    }
+                                    let c = pixels[p] as u32;
+                                    let m = pixels[p + 1] as u32;
+                                    let yy = pixels[p + 2] as u32;
+                                    let k = pixels[p + 3] as u32;
+                                    let ik = 255 - k;
+                                    (
+                                        (((255 - c) * ik) / 255) as u8,
+                                        (((255 - m) * ik) / 255) as u8,
+                                        (((255 - yy) * ik) / 255) as u8,
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            let cid = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+                            if Some(cid) == transparent_id {
+                                continue;
+                            }
+                            disp.pixel_pending(
+                                (x + dx as i32) as f64,
+                                (y + dy as i32) as f64,
                                 cid,
                             );
                             drawn += 1;
@@ -2434,4 +2540,28 @@ end)
     assert!(got.starts_with("true,200,pong-body"), "got: {}", got);
     let _ = server.join();
 }
+#[test]
+fn yt_lua_parse_saved_html() {
+    let html = match std::fs::read_to_string(r"C:\Windows\Temp\yt_search.html") {
+        Ok(s) => s,
+        Err(_) => return, // probe file not present; fetch with http_probe_youtube_search
+    };
+    let lua = Lua::new();
+    let yt_src = include_str!("../../samples/yt.lua");
+    let yt: Table = lua.load(yt_src).eval().expect("yt.lua loads");
+    let parse: Function = yt.get("parseSearch").expect("parseSearch");
+    let res: Table = parse.call(html).expect("parseSearch call");
+    let n = res.len().expect("len");
+    println!("parsed videos: {}", n);
+    assert!(n >= 5, "parsed {}", n);
+    let first: Table = res.get(1).unwrap();
+    let id: String = first.get("id").unwrap();
+    let title: String = first.get("title").unwrap();
+    let len: Option<String> = first.get("length").ok();
+    let ch: Option<String> = first.get("channel").ok();
+    let views: Option<String> = first.get("views").ok();
+    println!("first: {} | {} | len {:?} | ch {:?} | views {:?}", id, title, len, ch, views);
+    assert!(!id.is_empty() && !title.is_empty());
+}
+
 }

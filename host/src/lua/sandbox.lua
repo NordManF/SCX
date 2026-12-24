@@ -804,6 +804,19 @@ local function make_display_proxy(id, props)
         end
         _error("drawSprite unavailable", 2)
     end
+    function proxy.drawJpeg(x, y, w, h, bytes, transparent)
+        if _type(bytes) ~= "string" then arg_error("drawJpeg", 5, "string", bytes) end
+        if _type(x) ~= "number" or _type(y) ~= "number"
+            or _type(w) ~= "number" or _type(h) ~= "number" then
+            _error("drawJpeg expects numbers (x, y, w, h)", 2)
+        end
+        local iw, ih = _math.floor(w), _math.floor(h)
+        if iw < 1 or ih < 1 then _error("drawJpeg: bad size", 2) end
+        if HOST.disp_jpeg then
+            return HOST.disp_jpeg(did, _math.floor(x), _math.floor(y), iw, ih, bytes, transparent)
+        end
+        _error("drawJpeg unavailable", 2)
+    end
     function proxy.drawLine(x, y, x1, y1, color)
         HOST.disp_line(did, x, y, x1, y1, color_to_id(color))
     end
@@ -2066,6 +2079,20 @@ local function build_sc(e)
             return fs_persist(st)
         end,
     }
+
+    -- ------------------------------------------------------------------
+    -- sc.openUrl(url): open an http(s) URL in the system default browser
+    -- (runs on the PC of the world host that runs scx-host).
+    -- ------------------------------------------------------------------
+    sc.openUrl = function(url)
+        if _type(url) ~= "string" then
+            _error("sc.openUrl(url): url must be a string", 2)
+        end
+        if not HOST.open_url then _error("sc.openUrl unavailable", 2) end
+        local ok, res = _pcall(HOST.open_url, url)
+        if ok then return true end
+        return nil, _tostring(res)
+    end
 
     e.__scx_pump = http_pump
     return sc

@@ -8,6 +8,7 @@ mod fonts;
 mod http;
 mod net;
 mod protocol;
+mod shell;
 
 use app::App;
 use conn::Conn;

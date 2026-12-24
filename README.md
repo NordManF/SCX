@@ -94,11 +94,24 @@ localId мода, старые миры, существующие скрипты
   - `sc.perf.mem_kb()/peak_kb()/reset_peak()/cpu_ms()` — метрики памяти Lua и CPU;
   - `sc.font.register(name, fontTable)` — свой bitmap-шрифт в формате
     `{fontWidth, fontHeight, charset, errorChar}`; `display.drawSprite(x, y, w, h,
-    pixels[, transparent])` — блит изображения (row-major таблица цветов).
+    pixels[, transparent])` — блит изображения (row-major таблица цветов);
+    `display.drawJpeg(x, y, w, h, bytes[, transparent])` — декодирование JPEG
+    в Rust-хосте и блит с масштабированием (тело `sc.http.get` бинарно-безопасно);
+  - `sc.openUrl(url)` — открыть http(s)-ссылку в системном браузере на ПК,
+    где запущен `scx-host` (ShellExecuteW).
+- **YouTube-библиотека** [`samples/yt.lua`](samples/yt.lua) для будущего
+  браузера SC-OS: `yt.search(query, cb)` (парсинг `youtube.com/results`:
+  id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
+  `yt.fetchThumbnail(id, cb)` (JPEG-обложка), `yt.extractId(url)`,
+  `yt.drawCard(...)` и `yt.play(id)` — открывает видео в системном браузере
+  через `sc.openUrl` (сам дисплей не может декодировать DASH-потоки YouTube,
+  поэтому воспроизведение идёт в браузере ПК). Демо-страница:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua).
 
 Примеры: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua) (корутины,
-метрики, fs, LAN, HTTP, свой шрифт и спрайт) и
-[`samples/badapple_512.lua`](samples/badapple_512.lua).
+метрики, fs, LAN, HTTP, свой шрифт и спрайт), [`samples/yt_demo.lua`](samples/yt_demo.lua)
+(YouTube-страница с обложками), [`samples/youtube_demo.lua`](samples/youtube_demo.lua)
+(простой HTTP-запрос) и [`samples/badapple_512.lua`](samples/badapple_512.lua).
 
 Подробности: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
@@ -111,7 +124,7 @@ installer/  scx-setup.exe: оверлей поверх воркшоп-мода, 
 mod-src/    SCX-скрипты мода: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json ассеты экранов SCXScreen_0..15
 tools/      генератор экранных ассетов
-samples/    примеры скриптов (scx_extras_demo.lua, badapple_512.lua)
+samples/    примеры (scx_extras_demo.lua, yt.lua, yt_demo.lua, youtube_demo.lua, badapple_512.lua)
 docs/       протокол
 patch_mod.py, sync_modules.py  — подготовка overlay и модулей для сборки
 ```
@@ -268,10 +281,24 @@ files are restored from the backup, SCX files are removed).
   - `sc.perf.mem_kb()/peak_kb()/reset_peak()/cpu_ms()` — Lua memory / CPU metrics;
   - `sc.font.register(name, fontTable)` — custom bitmap font in the
     `{fontWidth, fontHeight, charset, errorChar}` format; `display.drawSprite(x,
-    y, w, h, pixels[, transparent])` — image blit (row-major color table).
+    y, w, h, pixels[, transparent])` — image blit (row-major color table);
+    `display.drawJpeg(x, y, w, h, bytes[, transparent])` — JPEG decoding in the
+    Rust host with scaled blit (`sc.http.get` bodies are binary-safe);
+  - `sc.openUrl(url)` — open an http(s) URL in the system default browser on the
+    PC running `scx-host` (ShellExecuteW).
+- **YouTube library** [`samples/yt.lua`](samples/yt.lua) for the upcoming SC-OS
+  browser: `yt.search(query, cb)` (parses `youtube.com/results`:
+  id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
+  `yt.fetchThumbnail(id, cb)` (JPEG cover), `yt.extractId(url)`,
+  `yt.drawCard(...)` and `yt.play(id)` — opens the video in the system browser
+  via `sc.openUrl` (the game display cannot decode YouTube DASH streams, so
+  actual playback happens in the PC browser). Demo page:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua).
 
 Examples: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua)
-(coroutines, metrics, fs, LAN, HTTP, custom font and sprite) and
+(coroutines, metrics, fs, LAN, HTTP, custom font and sprite),
+[`samples/yt_demo.lua`](samples/yt_demo.lua) (YouTube page with covers),
+[`samples/youtube_demo.lua`](samples/youtube_demo.lua) (plain HTTP request) and
 [`samples/badapple_512.lua`](samples/badapple_512.lua).
 
 Details: [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
@@ -285,7 +312,7 @@ installer/  scx-setup.exe: overlay on top of the Workshop mod, backup, rollback,
 mod-src/    SCX mod scripts: SCXVM.lua, SCXBridge.lua, SCX/json.lua, bus/transport
 screen-src/ TGA/rend/json assets for SCXScreen_0..15
 tools/      screen asset generator
-samples/    example scripts (scx_extras_demo.lua, badapple_512.lua)
+samples/    examples (scx_extras_demo.lua, yt.lua, yt_demo.lua, youtube_demo.lua, badapple_512.lua)
 docs/       protocol
 patch_mod.py, sync_modules.py  — overlay and module preparation for the build
 ```
