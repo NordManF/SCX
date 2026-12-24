@@ -57,8 +57,55 @@ struct ProcessInfo {
     dw_thread_id: DWORD,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct JobBasicLimitInfo {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct JobExtendedLimitInfo {
+    basic_limit_information: JobBasicLimitInfo,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
 #[link(name = "kernel32")]
 extern "system" {
+    fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        h_job: HANDLE,
+        job_object_info_class: u32,
+        lp_job_object_info: *const c_void,
+        cb_job_object_info_length: DWORD,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
     fn CreateProcessW(
         lp_application_name: *const u16,
         lp_command_line: *mut u16,
@@ -133,6 +180,7 @@ static SPAWNED: AtomicBool = AtomicBool::new(false);
 static DETACHED: AtomicBool = AtomicBool::new(false);
 static H_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static H_MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static H_JOB: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -180,6 +228,36 @@ unsafe fn dbg(msg: &str) {
     CloseHandle(h);
 }
 
+/// Creates (once) a Job Object with KILL_ON_JOB_CLOSE and returns its handle.
+/// All host processes belong to this job, so the OS terminates them when the
+/// game exits/crashes or the DLL is unloaded.
+unsafe fn ensure_job() -> HANDLE {
+    let existing = H_JOB.load(Ordering::SeqCst);
+    if !existing.is_null() {
+        return existing;
+    }
+    let job = CreateJobObjectW(ptr::null(), ptr::null());
+    if job.is_null() {
+        dbg("job create FAILED");
+        return ptr::null_mut();
+    }
+    let mut info = JobExtendedLimitInfo::default();
+    info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = SetInformationJobObject(
+        job,
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+        &info as *const _ as *const c_void,
+        std::mem::size_of::<JobExtendedLimitInfo>() as DWORD,
+    );
+    if ok == 0 {
+        dbg("job set info FAILED");
+        CloseHandle(job);
+        return ptr::null_mut();
+    }
+    H_JOB.store(job, Ordering::SeqCst);
+    job
+}
+
 unsafe fn spawn_host() -> bool {
     let host = host_path();
     if host.is_empty() {
@@ -203,7 +281,18 @@ unsafe fn spawn_host() -> bool {
         CloseHandle(pi.h_thread);
     }
     H_PROCESS.store(pi.h_process, Ordering::SeqCst);
-    dbg(&format!("spawn OK pid={}", pi.dw_process_id));
+    // Put the host into a kill-on-close job: child of ScrapMechanic.exe and
+    // guaranteed to die together with it (even on a hard crash).
+    let job = ensure_job();
+    let mut in_job = false;
+    if !job.is_null() {
+        let assigned = AssignProcessToJobObject(job, pi.h_process);
+        in_job = assigned != 0;
+        if !in_job {
+            dbg("job assign FAILED");
+        }
+    }
+    dbg(&format!("spawn OK pid={} job={}", pi.dw_process_id, in_job));
     true
 }
 
@@ -1853,6 +1942,10 @@ pub unsafe extern "system" fn DllMain(
             if !h.is_null() {
                 TerminateProcess(h, 0);
                 CloseHandle(h);
+            }
+            let job = H_JOB.swap(ptr::null_mut(), Ordering::SeqCst);
+            if !job.is_null() {
+                CloseHandle(job);
             }
             SPAWNED.store(false, Ordering::SeqCst);
             1
