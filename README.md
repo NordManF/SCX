@@ -98,15 +98,22 @@ localId мода, старые миры, существующие скрипты
     `display.drawJpeg(x, y, w, h, bytes[, transparent])` — декодирование JPEG
     в Rust-хосте и блит с масштабированием (тело `sc.http.get` бинарно-безопасно);
   - `sc.openUrl(url)` — открыть http(s)-ссылку в системном браузере на ПК,
-    где запущен `scx-host` (ShellExecuteW).
+    где запущен `scx-host` (ShellExecuteW);
+  - `sc.player.play(urlOrId[, {display=..., speaker=...}])` / `sc.player.stop()` /
+    `sc.player.status()` — встроенный медиаплеер: видео декодируется в хосте
+    (`yt-dlp` + `ffmpeg`, первый запуск сам скачивает их в
+    `%LOCALAPPDATA%\SCX\bin`) и выводится прямо на дисплей в его нативном
+    разрешении с 30 fps (letterbox), звук приближённо синтезируется нотами
+    через `Speaker` (`SC_PRIVATE_fastPlaySound`, инструменты `AUDIO0..9`).
 - **YouTube-библиотека** [`samples/yt.lua`](samples/yt.lua) для будущего
   браузера SC-OS: `yt.search(query, cb)` (парсинг `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG-обложка), `yt.extractId(url)`,
-  `yt.drawCard(...)` и `yt.play(id)` — открывает видео в системном браузере
-  через `sc.openUrl` (сам дисплей не может декодировать DASH-потоки YouTube,
-  поэтому воспроизведение идёт в браузере ПК). Демо-страница:
-  [`samples/yt_demo.lua`](samples/yt_demo.lua).
+  `yt.drawCard(...)`, `yt.watch(id)` — воспроизведение ВНУТРИ дисплея через
+  `sc.player` (e/Enter в демо; q — стоп), `yt.play(id)` — открыть в системном
+  браузере через `sc.openUrl`. Демо-страница:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` поиск, `w/s` выбор,
+  `e`/Enter — встроенный плеер, `b` — браузер, `r` — обновить.
 
 Примеры: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua) (корутины,
 метрики, fs, LAN, HTTP, свой шрифт и спрайт), [`samples/yt_demo.lua`](samples/yt_demo.lua)
@@ -285,15 +292,22 @@ files are restored from the backup, SCX files are removed).
     `display.drawJpeg(x, y, w, h, bytes[, transparent])` — JPEG decoding in the
     Rust host with scaled blit (`sc.http.get` bodies are binary-safe);
   - `sc.openUrl(url)` — open an http(s) URL in the system default browser on the
-    PC running `scx-host` (ShellExecuteW).
+    PC running `scx-host` (ShellExecuteW);
+  - `sc.player.play(urlOrId[, {display=..., speaker=...}])` / `sc.player.stop()` /
+    `sc.player.status()` — built-in media player: video is decoded on the host
+    (`yt-dlp` + `ffmpeg`, downloaded automatically on first use into
+    `%LOCALAPPDATA%\SCX\bin`) and written to the display at its native
+    resolution at 30 fps (letterboxed); audio is approximated as notes through
+    the `Speaker` component (`SC_PRIVATE_fastPlaySound`, `AUDIO0..9`).
 - **YouTube library** [`samples/yt.lua`](samples/yt.lua) for the upcoming SC-OS
   browser: `yt.search(query, cb)` (parses `youtube.com/results`:
   id/title/channel/length/views), `yt.trending(cb)`, `yt.oembed(id, cb)`,
   `yt.fetchThumbnail(id, cb)` (JPEG cover), `yt.extractId(url)`,
-  `yt.drawCard(...)` and `yt.play(id)` — opens the video in the system browser
-  via `sc.openUrl` (the game display cannot decode YouTube DASH streams, so
-  actual playback happens in the PC browser). Demo page:
-  [`samples/yt_demo.lua`](samples/yt_demo.lua).
+  `yt.drawCard(...)`, `yt.watch(id)` — plays inside the display via
+  `sc.player` (`e`/Enter in the demo, `q` stops), `yt.play(id)` — opens in the
+  system browser via `sc.openUrl`. Demo page:
+  [`samples/yt_demo.lua`](samples/yt_demo.lua): `1–4` search, `w/s` select,
+  `e`/Enter — built-in player, `b` — browser, `r` — reload.
 
 Examples: [`samples/scx_extras_demo.lua`](samples/scx_extras_demo.lua)
 (coroutines, metrics, fs, LAN, HTTP, custom font and sprite),

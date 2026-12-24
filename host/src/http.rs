@@ -514,3 +514,152 @@ fn http_probe_youtube_search() {
         let _ = std::fs::write(format!("C:\\Windows\\Temp\\yt_{}.html", name), &d.body);
     }
 }
+
+/// Streams a (possibly large) URL to a file on disk. Follows redirects.
+/// Used by the media player to fetch yt-dlp / ffmpeg binaries.
+pub fn download_file(url: &str, dest: &std::path::Path) -> Result<u64, String> {
+    use std::fs::File;
+    use std::io::Write;
+    let mut current = url.to_string();
+    for step in 0..=MAX_REDIRECTS {
+        let u = parse_url(&current)?;
+        let (status, loc, written) = fetch_to_file(&u, dest)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if step == MAX_REDIRECTS {
+                return Err("too many redirects".into());
+            }
+            let loc = loc.ok_or_else(|| "redirect without Location".to_string())?;
+            current = resolve_redirect(&u, loc.trim());
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {}", status));
+        }
+        let _ = File::open(dest);
+        return Ok(written);
+    }
+    Err("too many redirects".into())
+}
+
+fn fetch_to_file(
+    u: &Url,
+    dest: &std::path::Path,
+) -> Result<(u16, Option<String>, u64), String> {
+    use std::fs::File;
+    use std::io::Write;
+    unsafe {
+        let agent = wide("scx-host/0.1");
+        let mut session =
+            WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, ptr::null(), ptr::null(), 0);
+        if session.is_null() {
+            session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+        }
+        if session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        WinHttpSetTimeouts(session, 20000, 20000, 60000, 60000);
+        let host_w = wide(&u.host);
+        let conn = WinHttpConnect(session, host_w.as_ptr(), u.port, 0);
+        if conn.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".into());
+        }
+        let verb = wide("GET");
+        let path_w = wide(&u.path);
+        let flags = if u.secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let req = WinHttpOpenRequest(
+            conn,
+            verb.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".into());
+        }
+        let headers = wide(
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\nAccept: */*",
+        );
+        let hdr_len = (headers.len() - 1) as u32;
+        let ok = WinHttpSendRequest(req, headers.as_ptr(), hdr_len, ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(req, ptr::null_mut()) != 0;
+        if !ok {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Err("HTTP request failed".into());
+        }
+        let mut status: u32 = 0;
+        let mut slen: u32 = 4;
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut slen,
+            ptr::null_mut(),
+        );
+        let mut location: Option<String> = None;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut buf = [0u16; 2048];
+            let mut len: u32 = (buf.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_LOCATION,
+                ptr::null(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                ptr::null_mut(),
+            ) != 0
+            {
+                let chars = (len / 2) as usize;
+                let end = buf[..chars.min(buf.len())]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(chars.min(buf.len()));
+                if end > 0 {
+                    location = Some(String::from_utf16_lossy(&buf[..end]));
+                }
+            }
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Ok((status as u16, location, 0));
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = File::create(dest).map_err(|e| format!("create {}: {}", dest.display(), e))?;
+        let mut total: u64 = 0;
+        let mut chunk = [0u8; 65536];
+        loop {
+            let mut read: u32 = 0;
+            let r = WinHttpReadData(
+                req,
+                chunk.as_mut_ptr() as *mut c_void,
+                chunk.len() as u32,
+                &mut read,
+            );
+            if r == 0 || read == 0 {
+                break;
+            }
+            file.write_all(&chunk[..read as usize])
+                .map_err(|e| format!("write: {}", e))?;
+            total += read as u64;
+        }
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+        Ok((status as u16, None, total))
+    }
+}

@@ -184,8 +184,8 @@ local yt = YT
 
 -- ============================================================================
 -- SCX YOUTUBE BROWSER DEMO (uses the yt.lua library below, embedded)
--- Display required, Keyboard optional (keys 1-4 search presets, w/s select,
--- e/Enter play in the system browser, r reload).
+-- Display required, Keyboard optional: 1-4 search presets, w/s select,
+-- e/Enter play INSIDE display (sc.player; q stops), b open in browser, r reload.
 -- ============================================================================
 local display = sc.getDisplays()[1]
 assert(display, "Connect a Display")
@@ -211,6 +211,7 @@ local pendingThumb = {}
 local tick = 0
 local lastKey = nil
 local toast = nil
+local playing = false
 
 local function log(msg)
   if terminal then pcall(terminal.send, msg) end
@@ -234,6 +235,7 @@ local function ensureThumbs()
 end
 
 function redraw()
+  if playing then return end
   display.clear("0f0f0f")
   display.drawFilledRect(1, 1, W, 24, "cc0000")
   display.drawText(6, 6, "YouTube", "ffffff", FONT, 60, false)
@@ -257,7 +259,7 @@ function redraw()
     end
   end
   display.drawFilledRect(1, H - 14, W, 14, "202020")
-  local foot = toast or "1-4 search  w/s select  e play  r reload"
+  local foot = toast or "1-4 search w/s sel e play b browser r reload"
   display.drawText(4, H - 11, foot, "b0b0b0", FONT, W - 8, false)
   display.update()
 end
@@ -289,13 +291,22 @@ end
 local function play(i)
   local it = items[i]
   if not it then return end
-  local ok, err = yt.play(it.id)
+  local ok, err = yt.watch(it.id)
   if ok then
-    toast = "Opened in browser: " .. it.title
-    log("YT play: " .. it.title .. " -> " .. yt.watchUrl(it.id))
+    playing = true
+    log("YT player start: " .. it.title)
   else
-    toast = "Open failed: " .. tostring(err)
+    toast = "Player failed: " .. tostring(err)
+    redraw()
   end
+end
+
+local function open_browser(i)
+  local it = items[i]
+  if not it then return end
+  local ok, err = yt.play(it.id)
+  toast = ok and ("Opened in browser: " .. it.title) or ("Open failed: " .. tostring(err))
+  if ok then log("YT browser: " .. it.title) end
   redraw()
 end
 
@@ -305,6 +316,29 @@ end
 
 function onUpdate()
   tick = tick + 1
+  if playing then
+    if tick % 20 == 0 then
+      local st = sc.player.status()
+      if st == "ended" or st == "stopped" or st:sub(1, 6) == "error:" then
+        playing = false
+        toast = "Playback: " .. st
+        redraw()
+      end
+    end
+    if keyboard then
+      local ok, pressed = pcall(keyboard.isPressed)
+      if ok and pressed == true then
+        local okK, key = pcall(keyboard.getLatestKeystroke)
+        if okK and key == "q" then
+          sc.player.stop()
+          playing = false
+          toast = "Stopped"
+          redraw()
+        end
+      end
+    end
+    return
+  end
   if keyboard then
     local ok, pressed = pcall(keyboard.isPressed)
     if ok and pressed == true then
@@ -325,6 +359,8 @@ function onUpdate()
           redraw()
         elseif key == "e" or key == "return" or key == "enter" then
           play(selected)
+        elseif key == "b" then
+          open_browser(selected)
         elseif key == "r" then
           run_search(query)
         end

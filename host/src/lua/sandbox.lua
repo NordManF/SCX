@@ -1820,6 +1820,7 @@ local function build_sc(e)
     local http_cbs = {}
     local http_pump
     http_pump = function()
+        if HOST.player_pump then _pcall(HOST.player_pump) end
         if not HOST.http_poll then return end
         local ok, list = _pcall(HOST.http_poll)
         if not ok or _type(list) ~= "table" then return end
@@ -2093,6 +2094,42 @@ local function build_sc(e)
         if ok then return true end
         return nil, _tostring(res)
     end
+
+    -- ------------------------------------------------------------------
+    -- sc.player: built-in media player (video -> display, audio -> Speaker)
+    -- ------------------------------------------------------------------
+    sc.player = {
+        -- play(urlOrVideoId[, { display = displayProxy, speaker = speakerProxy }])
+        play = function(urlOrId, opts)
+            if _type(urlOrId) ~= "string" or urlOrId == "" then
+                _error("sc.player.play(urlOrId[, opts]): url or video id expected", 2)
+            end
+            opts = opts or {}
+            local disp = opts.display or sc.getDisplays()[1]
+            if disp == nil then _error("sc.player.play: no display connected", 2) end
+            local did = disp.getId()
+            local w, h = disp.getDimensions()
+            local spk = opts.speaker or sc.getSpeakers()[1]
+            local sid = nil
+            if spk ~= nil and spk.getId then sid = spk.getId() end
+            local url = urlOrId
+            if not _string_find(url, "^https?://") then
+                url = "https://www.youtube.com/watch?v=" .. url
+            end
+            if not HOST.player_start then _error("sc.player unavailable", 2) end
+            return HOST.player_start(url, did, w, h, sid)
+        end,
+        stop = function()
+            if HOST.player_stop then _pcall(HOST.player_stop) end
+        end,
+        status = function()
+            if HOST.player_status then
+                local ok, st = _pcall(HOST.player_status)
+                if ok then return st end
+            end
+            return "unavailable"
+        end,
+    }
 
     e.__scx_pump = http_pump
     return sc

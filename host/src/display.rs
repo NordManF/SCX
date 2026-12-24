@@ -824,6 +824,35 @@ impl Display {
         merge_rects(all)
     }
 
+    /// Writes an RGB24 frame (w x h, already scaled to the display size) into
+    /// the canvas and schedules a mirror commit. Used by the media player.
+    pub fn set_frame_rgb24(&mut self, fw: u32, fh: u32, rgb: &[u8]) {
+        let dw = self.width as usize;
+        let dh = self.height as usize;
+        let fw = fw as usize;
+        let fh = fh as usize;
+        if fw == 0 || fh == 0 || rgb.len() < fw * fh * 3 {
+            return;
+        }
+        for y in 0..dh {
+            let sy = y * fh / dh;
+            let src_row = sy * fw * 3;
+            let dst_row = y * dw;
+            for x in 0..dw {
+                let sx = x * fw / dw;
+                let p = src_row + sx * 3;
+                self.pixels[dst_row + x] =
+                    ((rgb[p] as u32) << 16) | ((rgb[p + 1] as u32) << 8) | rgb[p + 2] as u32;
+            }
+        }
+        self.pending.clear();
+        self.back_color = 0;
+        self.dirty.fill(true);
+        self.dirty_all = true;
+        self.pending_applied = true;
+        self.update_flag = true;
+    }
+
     /// Commit pending work; returns binary op block for changed scene or None.
     pub fn commit(&mut self) -> Option<Vec<u8>> {
         if !self.update_flag {

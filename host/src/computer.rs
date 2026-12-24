@@ -1503,6 +1503,50 @@ fn make_host(
             )?,
         )?;
     }
+    // --- built-in media player (yt-dlp + ffmpeg + Speaker tones) ---
+    {
+        t.set(
+            "player_start",
+            lua.create_function(
+                move |_lua, (url, display_id, w, h, speaker_id): (String, u32, u32, u32, Option<u32>)| {
+                    crate::media::start(cid, url, display_id, w, h, speaker_id).map_err(a_err)
+                },
+            )?,
+        )?;
+        t.set(
+            "player_stop",
+            lua.create_function(move |_lua, _: ()| {
+                crate::media::stop(cid);
+                Ok(())
+            })?,
+        )?;
+        t.set(
+            "player_status",
+            lua.create_function(move |_lua, _: ()| Ok(crate::media::status(cid)))?,
+        )?;
+    }
+    {
+        let displays = displays.clone();
+        let out = out.clone();
+        t.set(
+            "player_pump",
+            lua.create_function(move |_lua, _: ()| {
+                let p = crate::media::poll(cid);
+                for (sp, pitch, note, dur) in p.notes {
+                    out.borrow_mut()
+                        .cmds
+                        .push(crate::media::note_cmd(sp, pitch, note, dur));
+                }
+                if let Some((did, w, h, rgb)) = p.frame {
+                    let mut d = displays.borrow_mut();
+                    if let Some(disp) = d.get_mut(&did) {
+                        disp.set_frame_rgb24(w, h, &rgb);
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
     // --- open a URL in the system default browser ---
     t.set(
         "open_url",

@@ -6,6 +6,7 @@ mod conn;
 mod display;
 mod fonts;
 mod http;
+mod media;
 mod net;
 mod protocol;
 mod shell;
