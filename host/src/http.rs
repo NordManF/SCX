@@ -441,3 +441,26 @@ mod tests {
         let _ = t.join();
     }
 }
+
+#[test]
+#[ignore]
+fn http_probe_youtube() {
+    let id = start("https://www.youtube.com/".to_string(), 15000, 999).unwrap();
+    let mut done = None;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for d in poll(999) {
+            if d.id == id {
+                done = Some(d);
+            }
+        }
+        if done.is_some() {
+            break;
+        }
+    }
+    let d = done.expect("youtube response");
+    println!("status={} ok={} len={} err={}", d.status, d.ok, d.body.len(), d.err);
+    let low = d.body.to_lowercase();
+    println!("has <title>: {} has youtube: {}", low.contains("<title"), low.contains("youtube"));
+    assert!(d.ok && d.status == 200, "status {} err {}", d.status, d.err);
+}
